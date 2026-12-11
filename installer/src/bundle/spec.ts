@@ -127,6 +127,60 @@ export function digestEntries(bundleDir: string): Record<string, ModEntryDigest>
     return entries;
 }
 
+/**
+ * WHAT DECIDES "THE SAME BUNDLE": ITS BYTES, NOT ITS BUILD ID.
+ *
+ * The build id is a digest of the PLUGIN's sources (scripts/stampBuild.mjs):
+ * it is the beacon's identity, compiled into renderer.js. It does not see the
+ * rest of the bundle: patcher.js and preload.js come from Vencord plus our
+ * rewrites (vencordRewrites.mjs), and renderer.js also carries the boot guard.
+ * FIELD BUG 2026-12-11 (owner's Mac): the desktop_core entry mode changed
+ * patcher.js only, the build id stayed 701801aba4790db3, and every "same
+ * build, skip" decision kept the OLD patcher.js. Discord's desktop_core
+ * loader ran it, it looked for _app.asar, threw, failed open, and Discord
+ * started without Subline in its window.
+ *
+ * So every shipped-vs-installed decision compares the manifests' `entries`
+ * (bytes and sha256 of every file, recorded by the build and checked against
+ * the files by inspectBundleDir). Any byte change in any entry is a different
+ * bundle. A manifest without entries (a hand-made test double) falls back to
+ * the build id, the only identity it has.
+ */
+export function sameBundleContent(
+    a: Pick<ModManifest, "buildId" | "entries"> | null | undefined,
+    b: Pick<ModManifest, "buildId" | "entries"> | null | undefined
+): boolean {
+    if (a === null || a === undefined || b === null || b === undefined) return false;
+    if (a.buildId !== b.buildId) return false;
+    const left = a.entries;
+    const right = b.entries;
+    if (left === null || typeof left !== "object" || right === null || typeof right !== "object") return true;
+    const names = new Set([...Object.keys(left), ...Object.keys(right)]);
+    for (const name of names) {
+        const x = left[name];
+        const y = right[name];
+        if (x === undefined || y === undefined) return false;
+        if (x.bytes !== y.bytes || x.sha256 !== y.sha256) return false;
+    }
+    return true;
+}
+
+/**
+ * A short identity of the bundle's CONTENT: the build id plus a digest of
+ * every entry's bytes and sha256, in name order. For logs and for "has the
+ * bundle on disk changed since this process started" (app/relaunch.ts).
+ * Equal ids mean sameBundleContent; any byte change in any entry changes it.
+ */
+export function bundleContentId(manifest: Pick<ModManifest, "buildId" | "entries">): string {
+    const entries = manifest.entries ?? {};
+    const hash = createHash("sha256");
+    for (const name of Object.keys(entries).sort()) {
+        const entry = entries[name] as ModEntryDigest;
+        hash.update(`${name}\n${entry.bytes}\n${entry.sha256}\n`);
+    }
+    return `${manifest.buildId}:${hash.digest("hex").slice(0, 16)}`;
+}
+
 export function renderManifest(manifest: ModManifest): string {
     return `${JSON.stringify(manifest, null, 4)}\n`;
 }

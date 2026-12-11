@@ -109,7 +109,7 @@ The relay sets these rules. In short (see also the privacy page):
 - A plan bought before 0.2.9 (Automatic) includes AI with no end.
 - An account that paid for AI before the price change keeps AI with no end
   (`acct.grandfather` in the relay).
-- A subscription is $1.99 a month or $19.99 a year (`upgradeCopy.ts`).
+- A subscription is $1.99 a month or $9.99 a year, or $19.99 once for AI for good (`upgradeCopy.ts`).
 - After a period, ⚡ gives up to 5 AI translations a day.
 
 **The daily ceiling.** Every kind of AI access has a daily ceiling. The
@@ -155,7 +155,7 @@ the same state.
 
 ### The plan panel and the one-time messages
 
-The plan panel shows the state, the two prices ($1.99 a month, $19.99 a year)
+The plan panel shows the state, the prices ($1.99 a month, $9.99 a year, $19.99 once)
 and **Enter a code**. "Enter a code" is there at every plan level. Every
 purchase names the Discord account first. The checkout opens in your browser.
 

@@ -466,8 +466,31 @@ export const RELAY_EVENT_URL = new URL("/v1/event", RELAY_URL).href;
 export const HEARD_EVENTS = ["heard_server", "heard_friend", "heard_reddit", "heard_video", "heard_search", "heard_store", "heard_other"] as const;
 export type HeardEvent = typeof HEARD_EVENTS[number];
 
-/** The funnel steps and answers the relay counts (relay POST /v1/event). Nothing else is ever sent. */
-export const FUNNEL_EVENTS = ["link_prompt", "link_open", "link_done", "link_cancel", "price_seen", ...HEARD_EVENTS] as const;
+/**
+ * The funnel steps and answers the relay counts (relay POST /v1/event,
+ * relay/src/funnelEvents.ts). Nothing else is ever sent. From 0.2.15 the way
+ * from the 7 days to paid too (events.ts PANEL STEPS): the last-day notice,
+ * the ended panel, the ✦ button, the prices shown and tapped by panel and
+ * plan, the account confirm, the payment page, a price panel closed with
+ * nothing tapped, and "You're on.".
+ */
+export const FUNNEL_EVENTS = [
+    "link_prompt", "link_open", "link_done", "link_cancel", "price_seen",
+    "last_day_shown", "last_day_subscribe", "last_day_later", "ended_shown", "plan_button",
+    "price_seen_ended", "price_seen_button", "price_seen_other",
+    "sub_ended_monthly", "sub_ended_annual", "sub_ended_lifetime",
+    "sub_button_monthly", "sub_button_annual", "sub_button_lifetime",
+    "sub_other_monthly", "sub_other_annual", "sub_other_lifetime",
+    "code_tap", "elsewhere_tap",
+    "confirm_shown", "confirm_yes", "confirm_no_account",
+    "co_opened", "co_blocked", "co_unreachable",
+    "close_ended", "close_button", "close_other",
+    "paid_on",
+    // The chat summary (0.2.15, chatSummary.ts): the bar shown, Summarize
+    // pressed, copied as image, and the plan bar tapped by a reader without AI.
+    "sum_bar", "sum_click", "sum_free_tap",
+    ...HEARD_EVENTS
+] as const;
 export type FunnelEvent = typeof FUNNEL_EVENTS[number];
 
 export function isFunnelEvent(name: unknown): name is FunnelEvent {
@@ -1060,6 +1083,91 @@ export async function fetchRelayPrefs(
                     : res.status === 429 ? "rate_limited"
                         : "unavailable";
         return { ok: false, error, status: res.status };
+    } catch {
+        return { ok: false, error: "network" };
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/* ------------------------------------------------------- chat summary -- */
+
+/**
+ * POST /v1/summary (relay/src/summary.ts, 0.2.15): the chat summary of a paid
+ * reader. The body is `{ lang, messages: [{ id, a, t }] }`, oldest first, at
+ * most SUMMARY_MAX_JSON bytes (the relay takes 256 KB).
+ */
+export const RELAY_SUMMARY_URL = new URL("/v1/summary", RELAY_URL).href;
+/** The relay gives the model 45 s; a little more here for the way there and back. */
+export const SUMMARY_TIMEOUT_MS = 55_000;
+export const SUMMARY_MAX_JSON = 262_144;
+
+export interface SummaryTopic { name: string; text: string; people: string[]; start: string | null; }
+export interface ChatSummary { gist: string; topics: SummaryTopic[]; }
+
+/**
+ * A summary answer. `error` is a short word, never remote prose:
+ * "ai_required" (402: no AI plan), "summary_limit" (429: 5 today),
+ * "off" (the owner switched the feature off), "not_linked", "rejected"
+ * (400/413), "unavailable" (5xx, a model failure, an answer that makes no
+ * sense), "network" (no answer).
+ */
+export type RelaySummaryResult =
+    | { ok: true; summary: ChatSummary; left?: number; }
+    | { ok: false; error: "ai_required" | "summary_limit" | "off" | "not_linked" | "rejected" | "unavailable" | "network"; status?: number; retryAfterMs?: number; };
+
+const SUMMARY_ID_RE = /^\d{1,20}$/;
+const str = (v: unknown, max: number): string | null => typeof v === "string" && v.trim() !== "" ? v.slice(0, max) : null;
+
+/**
+ * The summary in an answer, read strictly, or null. At most 5 topics, 5
+ * people each. The relay caps the lengths (summary.ts: a headline of 8
+ * words, titles of 5, texts of 3 sentences); these caps only keep a wrong
+ * answer from ever drawing a wall of text in the panel.
+ */
+export function summaryFrom(raw: unknown): ChatSummary | null {
+    const o = raw as any;
+    const gist = str(o?.gist, 80);
+    if (gist === null || !Array.isArray(o?.topics)) return null;
+    const topics: SummaryTopic[] = [];
+    for (const t of o.topics.slice(0, 5)) {
+        const name = str(t?.name, 60), text = str(t?.text, 600);
+        if (name === null || text === null) continue;
+        const people = Array.isArray(t.people) ? t.people.filter((p: unknown): p is string => typeof p === "string" && p !== "").slice(0, 5).map((p: string) => p.slice(0, 64)) : [];
+        const start = typeof t.start === "string" && SUMMARY_ID_RE.test(t.start) ? t.start : null;
+        topics.push({ name, text, people, start });
+    }
+    return topics.length === 0 ? null : { gist, topics };
+}
+
+/** POST the summary request. Never throws, never rejects. */
+export async function fetchRelaySummary(
+    credential: string,
+    install: string,
+    bodyJson: string,
+    fetchImpl: typeof fetch = fetch,
+    timeoutMs: number = SUMMARY_TIMEOUT_MS
+): Promise<RelaySummaryResult> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const res = await fetchImpl(RELAY_SUMMARY_URL, { method: "POST", headers: relayHeaders(credential, install, true), body: bodyJson, signal: controller.signal });
+        let body: any = null;
+        try { body = await res.json(); } catch { /* fall through */ }
+        if (res.ok && body?.ok === true) {
+            const summary = summaryFrom(body);
+            if (summary === null) return { ok: false, error: "unavailable", status: res.status };
+            return { ok: true, summary, ...(typeof body.left === "number" && body.left >= 0 ? { left: body.left } : {}) };
+        }
+        const word = body && typeof body.error === "string" ? body.error : "";
+        const retryAfterMs = typeof body?.retryAfterMs === "number" && body.retryAfterMs > 0 ? body.retryAfterMs : undefined;
+        const error = res.status === 402 && word === "ai_required" ? "ai_required"
+            : res.status === 402 && word === "not_linked" ? "not_linked"
+                : res.status === 429 && word === "summary_limit" ? "summary_limit"
+                    : res.status === 503 && word === "off" ? "off"
+                        : res.status === 400 || res.status === 413 ? "rejected"
+                            : "unavailable";
+        return { ok: false, error, status: res.status, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
     } catch {
         return { ok: false, error: "network" };
     } finally {

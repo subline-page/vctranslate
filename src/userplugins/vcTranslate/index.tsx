@@ -8,7 +8,7 @@ import { relaunch } from "@utils/native";
 import { copyToClipboard } from "@utils/clipboard";
 import {
     ChannelStore, ComponentDispatch, DraftStore, FluxDispatcher, GuildMemberStore, GuildRoleStore, LocaleStore, Menu, MessageActions, MessageStore,
-    Parser, React, ReactDOM, SelectedChannelStore, Tooltip, UserStore
+    Parser, React, ReactDOM, ReadStateStore, RestAPI, SelectedChannelStore, Tooltip, UserStore
 } from "@webpack/common";
 import ErrorBoundary from "@components/ErrorBoundary";
 import type { NavContextMenuPatchCallback } from "@api/ContextMenu";
@@ -55,6 +55,8 @@ import { languageLabel } from "./langLabel";
 import settings, { RELAY_ENGINE } from "./settings";
 import { onSettingsChanged } from "./settingsBridge";
 import { toast, type ToastKind } from "./toast";
+import { channelKind, createSummaryController, isPaidState, type RawMessage, SUMMARY_PAGE, type SummaryController } from "./chatSummary";
+import { mountSummarySpark, setSummaryUi, SummaryBlueBar, SummaryChip, SummaryPanelHost, SummaryPopout, subscribeSummary, summaryChipShown, summaryPopoutShown } from "./summaryUi";
 import { shouldSkip } from "./skip";
 import {
     connectInstallIdSetting, EARLY_CHECK_MS, earlyCheckSince, endEarlyCheck, forgetInstallId, installIdOnce, knownInstallId, loadLocalTasteCount,
@@ -62,7 +64,7 @@ import {
     setTasteScope, TASTE_CAP, tasteBearer, tasteCap, tasteExhausted, tasteRemaining, useInstallId
 } from "./taste";
 import {
-    recordError, recordPluginLoaded, recordRendered, recordTranslation, resetStatusBeacon
+    recordError, recordPluginLoaded, recordRendered, recordRendererStarted, recordSummary, recordTranslation, resetStatusBeacon
 } from "./statusBeacon";
 import { BUILD_ID, PLUGIN_VERSION, type BeaconErrorCode } from "./statusShape";
 import {
@@ -123,6 +125,12 @@ import { openSharePreview, setShareLog } from "./sharePanel";
 import { recentErrorCodes } from "./recentErrors";
 
 const logger = new Logger("VcTranslate");
+
+// Subline's code is in Discord's window (0.2.15): at module load, which is
+// when Vencord's renderer loads, on the login screen too. The first-start gate
+// needs this proof without a login (statusBeacon.ts recordRendererStarted).
+// Never throws.
+recordRendererStarted();
 
 // THE ONE PIPELINE (0.2.9, AI only). Every message goes to ✦ (the relay):
 // Google's fast ≈ tier and the short-message judge are gone (spec decision 1).
@@ -1044,9 +1052,10 @@ let confirmedFor: { account: string; until: number; } | null = null;
 /** How long a confirm given for a Link covers the purchase or code that the link was for. */
 const CONFIRM_CARRIES_MS = 10 * 60_000;
 
-function withAccountConfirm(then: () => void): void {
+function withAccountConfirm(then: () => void, purchase = false): void {
     const me = signedInAccount();
     if (me === null) {
+        if (purchase) sendEvent("confirm_no_account");
         sayResult(LINK_COPY.noAccount, "failure");
         return;
     }
@@ -1061,9 +1070,11 @@ function withAccountConfirm(then: () => void): void {
         yes: () => {
             // Signed in as someone else meanwhile: that account never confirmed.
             if (epoch !== accountEpoch) return;
+            if (purchase) sendEvent("confirm_yes");
             then();
         }
     });
+    if (shown && purchase) sendEvent("confirm_shown");
     if (!shown) {
         // Nothing binds without the confirm.
         logger.error("The account confirm could not be opened.");
@@ -1834,6 +1845,7 @@ async function settleFinishedElsewhere(account: string, sentOn: string | null, t
  */
 function payElsewhere(plan: Plan): void {
     checkoutTarget = plan === "automatic" ? "automatic" : "ai";
+    checkoutAskedThisSession = true;
     void getCheckoutFlow().startElsewhere(plan).then(result => {
         if (typeof result === "object") {
             if (!openPayElsewhere(result.url)) sayResult(LINK_COPY.ownWindowFailed, "failure");
@@ -1846,11 +1858,11 @@ function payElsewhere(plan: Plan): void {
 /** "Pay on another device" from a buy panel: the account confirm first, as for Buy. */
 function payElsewhereConfirmed(plan: Plan | null): void {
     if (plan !== null) {
-        withAccountConfirm(() => payElsewhere(plan));
+        withAccountConfirm(() => payElsewhere(plan), true);
         return;
     }
     // Add AI: which plan first.
-    if (!openElsewherePlanChoice(p => withAccountConfirm(() => payElsewhere(p)))) sayResult(LINK_COPY.ownWindowFailed, "failure");
+    if (!openElsewherePlanChoice(p => withAccountConfirm(() => payElsewhere(p), true))) sayResult(LINK_COPY.ownWindowFailed, "failure");
 }
 
 /**
@@ -2099,6 +2111,8 @@ function onTargetLangMaybeChanged(): void {
 let checkoutFlow: CheckoutFlow | null = null;
 /** What the open checkout is for: done once the relay says this install has it. */
 let checkoutTarget: "automatic" | "ai" = "automatic";
+/** A checkout was asked for in this session (Buy or another device): "You're on." then counts as paid_on. */
+let checkoutAskedThisSession = false;
 
 function getCheckoutFlow(): CheckoutFlow {
     if (checkoutFlow !== null) return checkoutFlow;
@@ -2416,6 +2430,8 @@ function announcePurchase(): void {
     // An early user did not buy anything: thank them instead.
     const early = earlyGrantPending;
     earlyGrantPending = false;
+    // A purchase made from here reached Discord (not a plan a link or a code brought).
+    if (!early && checkoutAskedThisSession) sendEvent("paid_on");
     noteWindowShown();
     // Its button takes exactly this notice down (Vencord's popNotice would take whatever is current).
     showLooseNotice(early ? UPGRADE_COPY.earlyNotice : UPGRADE_COPY.purchasedNotice, UPGRADE_COPY.purchasedNoticeButton, takeDown => takeDown());
@@ -2430,8 +2446,30 @@ function openUpgradeForLevel(): void {
     openUpgradeFor(false);
 }
 
+/**
+ * Where a panel with the prices was opened from, for the funnel steps
+ * (relay funnelEvents.ts): the ended panel, the plan panel the ✦ button
+ * opened, or the plan panel from anywhere else.
+ */
+type PanelFrom = "ended" | "button" | "other";
+
+/** The prices were shown on a panel opened from `from`. */
+function notePricesShown(from: PanelFrom): void {
+    sendEvent(`price_seen_${from}`);
+    // The original step: the prices in front of a linked account with nothing yet.
+    if (priceSeenApplies({ linkState: linkState(), level: entitlementLevel(), code: savedCode() })) sendEvent("price_seen");
+}
+
+/** A price pressed on a panel from `from`: counted, then the account confirm and the checkout. */
+function subscribeFrom(from: PanelFrom): (plan: Plan) => void {
+    return plan => {
+        if (plan !== "automatic") sendEvent(`sub_${from}_${plan}`);
+        withAccountConfirm(() => startCheckout(plan), true);
+    };
+}
+
 /** openUpgradeForLevel; `asked`: the relay was just asked (askThenOpenUpgrade), so it is not asked again. */
-function openUpgradeFor(asked: boolean): void {
+function openUpgradeFor(asked: boolean, from: PanelFrom = "other"): void {
     noteWindowShown();
     // Not linked: Link first. Buying or a code would only be refused.
     if (linkNeeded()) {
@@ -2460,7 +2498,7 @@ function openUpgradeFor(asked: boolean): void {
     // before) instead of a sale, which could otherwise reach the installer's
     // id every local account shares (checkout.ts header).
     if (!asked && view.state !== "subscribed" && view.state !== "pending" && linkState() === "unknown") {
-        void askThenOpenUpgrade();
+        void askThenOpenUpgrade(from);
         return;
     }
     // THE PLAN PANEL (0.2.9 spec, decisions 11 and 15): the state, and
@@ -2479,12 +2517,12 @@ function openUpgradeFor(asked: boolean): void {
     }
     openPlanPanel({
         state: view.hover,
-        subscribe: plan => withAccountConfirm(() => startCheckout(plan)),
-        enterCode: openCodeEntryOrLink,
-        elsewhere: () => payElsewhereConfirmed(null)
+        subscribe: subscribeFrom(from),
+        enterCode: () => { sendEvent("code_tap"); openCodeEntryOrLink(); },
+        elsewhere: () => { sendEvent("elsewhere_tap"); payElsewhereConfirmed(null); },
+        dismissed: () => sendEvent(`close_${from}`)
     });
-    // The prices, in front of a linked account with nothing yet.
-    if (priceSeenApplies({ linkState: linkState(), level, code: savedCode() })) sendEvent("price_seen");
+    notePricesShown(from);
 }
 
 /**
@@ -2512,7 +2550,7 @@ let askingBeforeSale = false;
  * account that is not linked (403 not_linked), and the static link never
  * opens for one (checkout.ts staticLinkAllowed). A switch meanwhile: nothing.
  */
-async function askThenOpenUpgrade(): Promise<void> {
+async function askThenOpenUpgrade(from: PanelFrom = "other"): Promise<void> {
     if (askingBeforeSale) return;
     askingBeforeSale = true;
     const epoch = accountEpoch;
@@ -2526,13 +2564,20 @@ async function askThenOpenUpgrade(): Promise<void> {
         askingBeforeSale = false;
     }
     if (epoch !== accountEpoch || session !== statusSession) return;
-    if (answered) openUpgradeFor(true);
+    if (answered) openUpgradeFor(true, from);
     else sayResult(LINK_COPY.unreachable, "failure");
 }
 
 function startCheckout(plan: Plan): void {
     checkoutTarget = plan === "automatic" ? "automatic" : "ai";
-    void getCheckoutFlow().start(plan).then(result => sayCheckoutResult(plan, result));
+    checkoutAskedThisSession = true;
+    void getCheckoutFlow().start(plan).then(result => {
+        // The payment page: opened, its tab blocked, or Subline not reached.
+        if (result === true) sendEvent("co_opened");
+        else if (result === "blocked") sendEvent("co_blocked");
+        else if (result === "unreachable") sendEvent("co_unreachable");
+        sayCheckoutResult(plan, result);
+    });
 }
 
 /** What a checkout (here or on another device) answered, said once. */
@@ -3302,7 +3347,8 @@ function listenForTyping(on: boolean): void {
 /** "Your AI translation ends tomorrow." with Subscribe, and "Later" inline (a notice has one button). */
 function showLastDayNotice(): void {
     noteWindowShown();
-    const later = () => takeNotice("plan");
+    sendEvent("last_day_shown");
+    const later = () => { sendEvent("last_day_later"); takeNotice("plan"); };
     const display = (
         <span>
             {PLAN_COPY.lastDay}{" "}
@@ -3316,6 +3362,7 @@ function showLastDayNotice(): void {
         </span>
     );
     putNotice("plan", PLAN_COPY.lastDay, PLAN_COPY.subscribe, () => {
+        sendEvent("last_day_subscribe");
         takeNotice("plan");
         openUpgradeForLevel();
     }, false, display);
@@ -3344,6 +3391,12 @@ function maybeShowUpdatePanel(): boolean {
  * (the session's first look), "switch" (a channel switch) or "change" (a
  * relay answer, the minute tick). Never throws.
  */
+/**
+ * The plan messages, at a start, a channel switch, a relay answer and the
+ * minute tick (`trigger` is for the log). 0.2.15: the ended panel opens the
+ * moment the period ends with Discord open (a "change"), not only at the
+ * next switch or start; still once per period and never while typing.
+ */
 function checkPlanMessages(trigger: "start" | "switch" | "change"): void {
     if (!planMessagesOn || planNotesKey === null) return;
     try {
@@ -3356,15 +3409,17 @@ function checkPlanMessages(trigger: "start" | "switch" | "change"): void {
         }
         if (typingNow()) return;
         if (maybeShowUpdatePanel()) return;
-        if ((trigger === "start" || trigger === "switch") && endedDue(view, planNotes)) {
-            const opened = openEndedPanel(view.periodDays ?? NEW_DAYS_FALLBACK, plan => withAccountConfirm(() => startCheckout(plan)));
+        if (endedDue(view, planNotes)) {
+            const opened = openEndedPanel(view.periodDays ?? NEW_DAYS_FALLBACK, subscribeFrom("ended"), () => sendEvent("close_ended"));
             if (opened) {
                 notePlan("ended", view.periodId!);
                 noteWindowShown();
+                sendEvent("ended_shown");
+                notePricesShown("ended");
             }
         }
     } catch (e) {
-        logger.warn(`the plan messages failed: ${e instanceof Error ? e.message : String(e)}`);
+        logger.warn(`the plan messages (${trigger}) failed: ${e instanceof Error ? e.message : String(e)}`);
     }
 }
 
@@ -5143,6 +5198,10 @@ function catchUp(channelId: string, opts: CatchUpOptions = {}) {
 
 function onChannelSelect({ channelId }: { channelId: string; }) {
     if (!channelId) return;
+    // The chat summary reads the unread state now, before Discord marks the
+    // channel read, and drops what it kept for the channel left (chatSummary.ts
+    // KEPT). Never throws.
+    summaryController?.onChannelSelect(channelId);
     // The backlog may not be fetched yet for a channel not visited this
     // session, so the history load that follows is still part of THIS open and
     // belongs in the quality tier's context. Armed before catch-up runs, so a
@@ -7278,7 +7337,8 @@ function SendInStatus({ channelId, anchor }: { channelId: string; anchor: Anchor
 function sparkClick(owner: object, props: ChatBarProps | undefined): void {
     const channelId = (props?.channel as { id?: unknown; } | undefined)?.id;
     if (!sendInAllowed() || typeof channelId !== "string") {
-        openUpgradeForLevel();
+        sendEvent("plan_button");
+        openUpgradeFor(false, "button");
         return;
     }
     setSendInPanel(sendInPanel?.owner === owner ? null : { owner, channelId });
@@ -7347,6 +7407,12 @@ function SparkButton(props: ChatBarProps & { isMainChat: boolean; isAnyChat: boo
     React.useEffect(() => subscribeSendIn(redraw), []);
     React.useEffect(() => sendInQueue.subscribe(redraw), []);
     React.useEffect(() => subscribePanel(redraw), []);
+    // The chat summary's badge sits on ✦ when Discord's bar does not carry it.
+    React.useEffect(() => subscribeSummary(redraw), []);
+    // ✦ on screen for its channel: the summary panel can open above it, and
+    // the chat is not left while this box shows it (a thread in the side panel).
+    const sparkChannel = props?.isAnyChat === false ? undefined : (props?.channel as { id?: unknown; } | undefined)?.id;
+    React.useEffect(() => mountSummarySpark(sparkChannel), [sparkChannel]);
     /** This button, as the panel's owner (the main box and the side box each have one). */
     const owner = React.useRef({}).current;
     /** The ✦ itself: where the panel and the status line are placed. */
@@ -7388,16 +7454,21 @@ function SparkButton(props: ChatBarProps & { isMainChat: boolean; isAnyChat: boo
     // shown (its Tooltip resets on a null text), so it only comes back on
     // the next hover after the panel has closed.
     const tooltip = panelOpen ? undefined : view.hover;
+    // The chat summary: a badge ON ✦ (it takes no room from typing).
+    const summaryShown = typeof channelId === "string" && summaryChipShown(channelId);
     const button = (
         <ChatBarButton tooltip={tooltip as string} onClick={() => sparkClick(owner, props)}>
             <style>{SPARK_CSS}</style>
-            <span
-                ref={glyph}
-                className={`${SPARK_CLASS} ${SPARK_CLASS}-${view.on ? "on" : "off"}`}
-                data-subline-spark={view.on ? "on" : "off"}
-                aria-hidden="true"
-            >
-                ✦
+            <span className="subline-sum-wrap" style={{ position: "relative" }}>
+                <span
+                    ref={glyph}
+                    className={`${SPARK_CLASS} ${SPARK_CLASS}-${view.on ? "on" : "off"}`}
+                    data-subline-spark={view.on ? "on" : "off"}
+                    aria-hidden="true"
+                >
+                    ✦
+                </span>
+                {summaryShown ? <SafeSummaryChip channelId={channelId} /> : null}
             </span>
         </ChatBarButton>
     );
@@ -7405,7 +7476,9 @@ function SparkButton(props: ChatBarProps & { isMainChat: boolean; isAnyChat: boo
     sparkBoxes.set(owner, { channelId, glyph });
     const labelShown = sendInOn(channelId);
     const statusShown = sendInQueue.view(channelId) !== null;
-    if (!panelOpen && !labelShown && !statusShown) return button;
+    // The summary panel opens here (above the message box) only when the chat has no host at its top.
+    const summaryPopout = summaryPopoutShown(channelId);
+    if (!panelOpen && !labelShown && !statusShown && !summaryPopout) return button;
     const close = () => { if (sendInPanel?.owner === owner) setSendInPanel(null); };
     return (
         <>
@@ -7414,6 +7487,7 @@ function SparkButton(props: ChatBarProps & { isMainChat: boolean; isAnyChat: boo
             {button}
             {statusShown ? <SendInStatus channelId={channelId} anchor={glyph} /> : null}
             {panelOpen ? <SendInPanel key={channelId} channelId={channelId} anchor={glyph} onClose={close} /> : null}
+            {summaryPopout && !panelOpen ? <Floating anchor={glyph} kind="panel"><SafeSummaryPopout channelId={channelId} /></Floating> : null}
         </>
     );
 }
@@ -7440,6 +7514,164 @@ let surfaceBudget: SurfaceBudget | null = null;
 
 /** The message-accessory id the surfaces register. */
 export const SURFACE_ACCESSORY_ID = "VcTranslateSurfaces";
+
+/* ------------------------------------------------- chat summary (0.2.15) -- */
+
+let summaryController: SummaryController | null = null;
+// A throw while drawing the button draws nothing: Discord's bar and the
+// message box render as before.
+const SafeSummaryBlueBar = safe("summary button (new messages bar)", SummaryBlueBar, m => logger.warn(m));
+const SafeSummaryChip = safe("summary button (message box)", SummaryChip, m => logger.warn(m));
+const SafeSummaryPanelHost = safe("summary panel (top of the chat)", SummaryPanelHost, m => logger.warn(m));
+const SafeSummaryPopout = safe("summary panel (above the message box)", SummaryPopout, m => logger.warn(m));
+
+/** The new messages bar patch's find (surfaces/patches.ts): whether it is in this Discord. */
+export const SUMMARY_BAR_FIND = "NewMessagesBarJumpToNewMessages_";
+/** patchInDiscord's answer for it (true/false are final for this Discord; null asks again, at most once a minute). */
+let summaryBarPatch: boolean | null = null;
+let summaryBarAskedAt = 0;
+/** Discord drew its bar through the patch this session: the patch is in. */
+let summaryBarSeen = false;
+const SUMMARY_PATCH_ASK_MS = 60_000;
+
+/** For status.json only. patchInDiscord scans every loaded module, so it is asked rarely. */
+function summaryPatchApplied(): boolean | null {
+    if (summaryBarSeen) return true;
+    if (summaryBarPatch !== null) return summaryBarPatch;
+    const now = Date.now();
+    if (summaryBarAskedAt !== 0 && now - summaryBarAskedAt < SUMMARY_PATCH_ASK_MS) return null;
+    summaryBarAskedAt = now;
+    summaryBarPatch = patchInDiscord((globalThis as any).Vencord, "VcTranslate", SUMMARY_BAR_FIND);
+    return summaryBarPatch;
+}
+
+/** The channel the summary should read again for a Discord event, or null. */
+function summaryChannelOf(payload: any): string | null {
+    const ch = payload?.channelId ?? payload?.message?.channel_id;
+    return typeof ch === "string" ? ch : null;
+}
+
+/**
+ * A new message in the open channel (the window may be in the background, so
+ * no switch happens): the count follows it. Other channels are read when the
+ * reader opens them.
+ */
+function summaryOnMessage(payload: any): void {
+    try {
+        // The controller reads only the selected channel and those on screen (a thread in the side panel).
+        const ch = summaryChannelOf(payload);
+        if (ch !== null) summaryController?.refresh(ch);
+    } catch { /* never in Discord's way */ }
+}
+
+/**
+ * Mark As Read drops what was kept; any other ack is read again. Mark As
+ * Read is a manual ack of everything (Discord's bar button, the channel menu,
+ * Escape: no messageId). A manual ack WITH a messageId is a single message
+ * or an Undo, which can move the read mark back: read again, nothing dropped.
+ */
+export function summaryAckIsMarkAsRead(payload: any): boolean {
+    return payload?.location?.objectType === "ack_manual" && payload?.messageId == null;
+}
+
+function summaryOnAck(payload: any): void {
+    try {
+        const ch = summaryChannelOf(payload);
+        if (ch === null) return;
+        if (summaryAckIsMarkAsRead(payload)) summaryController?.markedRead(ch);
+        else summaryController?.refresh(ch);
+    } catch { /* never in Discord's way */ }
+}
+
+/** A channel or thread deleted (or no longer there for the reader): its summary state and mark go. */
+function summaryOnDelete(payload: any): void {
+    try {
+        const ch = payload?.channel?.id;
+        if (typeof ch === "string") summaryController?.forget(ch);
+    } catch { /* never in Discord's way */ }
+}
+
+/** The window came back: the open channel is read again. */
+function summaryOnFocus(): void {
+    try {
+        const ch = SelectedChannelStore.getChannelId();
+        if (typeof ch === "string") summaryController?.refresh(ch);
+    } catch { /* never in Discord's way */ }
+}
+
+const SUMMARY_EVENTS: Array<[string, (payload: any) => void]> = [
+    ["MESSAGE_CREATE", summaryOnMessage],
+    ["LOAD_MESSAGES_SUCCESS", summaryOnMessage],
+    ["CHANNEL_ACK", summaryOnAck],
+    ["WINDOW_FOCUS", summaryOnFocus],
+    ["CHANNEL_DELETE", summaryOnDelete],
+    ["THREAD_DELETE", summaryOnDelete]
+];
+
+/** The guild of a channel, or null (a DM, a group DM, or a channel Discord does not know). */
+function guildOfChannel(channelId: string): string | null {
+    try {
+        const g = (ChannelStore.getChannel(channelId) as any)?.guild_id;
+        return typeof g === "string" && g !== "" ? g : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * The ids of the messages Discord has loaded for a channel, the reader's own
+ * left out: Discord never counts them as unread (a message the reader sends
+ * marks the channel read up to it, ReadStateStore MESSAGE_CREATE), so the
+ * loaded-messages count matches Discord's.
+ */
+export function loadedMessageIds(channelId: string): string[] {
+    const list: any = MessageStore.getMessages(channelId);
+    const arr: any[] = typeof list?.toArray === "function" ? list.toArray() : [];
+    let me: unknown;
+    try { me = UserStore.getCurrentUser()?.id; } catch { me = undefined; }
+    return arr
+        .filter(m => typeof me !== "string" || m?.author?.id !== me)
+        .map(m => m?.id)
+        .filter((id): id is string => typeof id === "string");
+}
+
+/** The chat summary's done book, per Discord account (chatSummary.ts DoneBook). */
+export const SUMMARY_DONE_KEY_PREFIX = "VcTranslate_summaryDone_";
+
+/** The chat summary, wired to Discord and the relay. Every call is guarded by the controller. */
+function makeSummaryController(): SummaryController {
+    return createSummaryController({
+        readState: () => ReadStateStore as any,
+        loadedIds: loadedMessageIds,
+        newestId: channelId => (ReadStateStore as any)?.lastMessageId?.(channelId) ?? null,
+        account: () => UserStore.getCurrentUser()?.id ?? null,
+        loadBook: account => DataStore.get<unknown>(SUMMARY_DONE_KEY_PREFIX + account),
+        saveBook: (account, data) => DataStore.set(SUMMARY_DONE_KEY_PREFIX + account, data),
+        now: () => Date.now(),
+        sparkHidden,
+        guildOf: guildOfChannel,
+        kindOf: channelId => channelKind((ChannelStore.getChannel(channelId) as any)?.type),
+        patchApplied: summaryPatchApplied,
+        defer: fn => { setTimeout(fn, 0); },
+        diag: recordSummary,
+        fetchPage: async (channelId, before) => {
+            const res: any = await RestAPI.get({ url: `/channels/${channelId}/messages`, query: { limit: SUMMARY_PAGE, ...(before ? { before } : {}) } });
+            return Array.isArray(res?.body) ? res.body as RawMessage[] : [];
+        },
+        nameOf: (m, guildId) => guildId && typeof m.author?.id === "string" ? GuildMemberStore.getNick(guildId, m.author.id) : null,
+        markup: markupResolversFor,
+        lang: () => String(settings.store.targetLang || "en"),
+        paid: () => entitlementLevel() === "ai" && isPaidState(getEntitlement()?.access?.state),
+        off: () => isFeatureOff("chat-summary"),
+        send: async json => {
+            const { credential, install } = await relayCredentials();
+            return transport.relaySummary(credential, install, json);
+        },
+        event: name => sendEvent(name),
+        openPlan: openUpgradeForLevel,
+        log: why => logger.warn(`[summary] ${why}`)
+    });
+}
 
 /**
  * Surfaces are translated while ✦ is on (0.2.9: there is no Google ≈ for an
@@ -8212,6 +8444,33 @@ export default definePlugin({
     // A user mention in a message ("@name"): the user's own name is the text.
     mentionName: guard("mentionName", "first", () => "name-mention", (original: unknown, name: unknown, user: any) =>
         nameHover("mentionName", original, name, () => user?.id)),
+    // CHAT SUMMARY (0.2.15): the button inside Discord's new messages bar
+    // (props: { content, channelId }). The component draws nothing unless the
+    // chat has 30+ unread; null (Discord's bar as it was) on any throw and
+    // when the owner switched "chat-summary" off.
+    newMessagesBarSummary: guard("newMessagesBarSummary", "null", () => "chat-summary", (props: any) => {
+        const channelId = props?.channelId;
+        if (typeof channelId !== "string" || summaryController === null) return null;
+        // A summary is in the reader's language: with Subline's settings
+        // unreadable there is none to offer, and Discord's bar stays as it was.
+        const lang: unknown = settings.store.targetLang;
+        if (typeof lang !== "string" || lang === "") return null;
+        summaryBarSeen = true;
+        return <SafeSummaryBlueBar key="subline-summary" channelId={channelId} />;
+    }),
+    // CHAT SUMMARY PANEL (0.2.15 rework): the host at the top of the chat,
+    // a child of the messages wrapper right after Discord's blue bar (the
+    // bar's parent, so the panel outlives the bar). Draws nothing until the
+    // reader opens the summary; null (the chat as it was) on any throw and
+    // when the owner switched "chat-summary" off.
+    chatSummaryPanel: guard("chatSummaryPanel", "null", () => "chat-summary", (channel: any) => {
+        const channelId = channel?.id;
+        if (typeof channelId !== "string" || summaryController === null) return null;
+        // As the button: with Subline's settings unreadable there is no summary to show.
+        const lang: unknown = settings.store.targetLang;
+        if (typeof lang !== "string" || lang === "") return null;
+        return <SafeSummaryPanelHost key="subline-summary-panel" channelId={channelId} />;
+    }),
     // The profile card (popout, full profile, DM side profile): a small grey
     // line under the name and the pronouns. Null (nothing appended) for
     // anyone without a plan, with the setting off, for the reader's own
@@ -8356,6 +8615,16 @@ export default definePlugin({
         // below delays nothing; the service sends nothing for a free install.
         startSurfaces();
         addMessageAccessory(SURFACE_ACCESSORY_ID, props => <SurfaceAccessory message={props.message} />);
+        // The chat summary (0.2.15): its button inside Discord's new messages
+        // bar (the patch), else next to ✦, in a chat with 30+ unread. Its own
+        // off switch ("chat-summary").
+        summaryController = makeSummaryController();
+        setSummaryUi({ controller: summaryController, log: why => logger.warn(`[summary] ${why}`) });
+        for (const [ev, fn] of SUMMARY_EVENTS) FluxDispatcher.subscribe(ev, fn);
+        try {
+            const open = SelectedChannelStore.getChannelId();
+            if (open) summaryController.onChannelSelect(open);
+        } catch { /* nothing open */ }
         void surfaceCache?.load();
         void surfaceBudget?.load();
 
@@ -8564,6 +8833,13 @@ export default definePlugin({
 
     stop() {
         removeMessageAccessory(SURFACE_ACCESSORY_ID);
+        for (const [ev, fn] of SUMMARY_EVENTS) FluxDispatcher.unsubscribe(ev, fn);
+        summaryController?.reset();
+        summaryBarPatch = null;
+        summaryBarAskedAt = 0;
+        summaryBarSeen = false;
+        summaryController = null;
+        setSummaryUi(null);
         // Every in-place text redraws empty (Discord's own text shows), then goes.
         inPlaceOn = false;
         redrawSwaps();
@@ -8648,6 +8924,7 @@ export default definePlugin({
         autoDroppedCode = "";
         announcedPurchase = "";
         checkoutTarget = "automatic";
+        checkoutAskedThisSession = false;
         activeTargetLang = null;
         FluxDispatcher.unsubscribe("CONNECTION_OPEN", onConnectionOpen);
         // The next start() resolves the signed-in account again.

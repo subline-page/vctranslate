@@ -33,7 +33,8 @@
         "relayChannels",
         "relayPrefs",
         "relayEvent",
-        "relaySwitch"
+        "relaySwitch",
+        "relaySummary"
     ];
 
     document.addEventListener(

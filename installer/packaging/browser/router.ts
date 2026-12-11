@@ -31,7 +31,8 @@ export const BRIDGE_METHODS = [
     "relayChannels",
     "relayPrefs",
     "relayEvent",
-    "relaySwitch"
+    "relaySwitch",
+    "relaySummary"
 ] as const;
 
 export type BridgeMethod = typeof BRIDGE_METHODS[number];
@@ -59,6 +60,16 @@ export const BROWSER_ENGINES = ["relay"] as const;
  */
 export function addonAppHeader(version: unknown): string | null {
     return typeof version === "string" && /^\d{1,4}(?:\.\d{1,4}){1,3}$/.test(version) ? `addon/${version}` : null;
+}
+
+/**
+ * The x-subline-os word for the browser's runtime.getPlatformInfo().os
+ * (0.2.15), as the desktop sends it from process.platform: one of four
+ * words, never a version or any other device detail. Anything this does not
+ * know (cros, android, openbsd, fuchsia, junk) is "other".
+ */
+export function addonOsLabel(os: unknown): "mac" | "win" | "linux" | "other" {
+    return os === "mac" ? "mac" : os === "win" ? "win" : os === "linux" ? "linux" : "other";
 }
 
 /** What the content script sends the background. */
@@ -117,7 +128,9 @@ const SIGNATURES: Record<BridgeMethod, readonly ArgKind[]> = {
     // its fixed list, so anything else is never sent.
     relayEvent: ["string", "string", "string"],
     // The version switch: a version name only (native.ts checks its form).
-    relaySwitch: ["string"]
+    relaySwitch: ["string"],
+    // A chat summary: credential, install, the JSON (native.ts checks its size).
+    relaySummary: ["string", "string", "string"]
 };
 
 /**

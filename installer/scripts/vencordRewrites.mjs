@@ -24,7 +24,7 @@ export function rewriteExactlyOnce(source, from, to, { file, what }) {
 export const PERSIST_FILE = "src/main/persistAfterDiscordUpdates.ts";
 
 const PERSIST_IMPORT = `import { copyFileSync, existsSync, readdirSync, renameSync } from "original-fs";`;
-const PERSIST_IMPORT_WITH_RW = `import { copyFileSync, existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from "original-fs";`;
+const PERSIST_IMPORT_WITH_RW = `import { closeSync, copyFileSync, existsSync, linkSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "original-fs";`;
 
 /** The two lines upstream runs on a Windows host update. The marker block goes right after them. */
 export const PERSIST_ANCHOR = "        renameSync(newAppAsar, newAppAsarBackup);\n        copyFileSync(oldVencordAsar, newAppAsar);\n";
@@ -108,7 +108,238 @@ export const QUIT_HOOK_BLOCK = [
     ""
 ].join("\n");
 
-/** persistAfterDiscordUpdates.ts with the marker carried across a host update, and the quit hook. */
+/** Upstream's platform block. The macOS host-patch block goes right before it. */
+export const PLATFORM_BLOCK_ANCHOR = "if (process.platform === \"win32\" || process.platform === \"linux\") {\n";
+
+/**
+ * macOS (0.2.15): Subline in Discord's desktop_core, never inside Discord.app.
+ *
+ * Discord.app is code-signed and sealed: a file changed or added in it before
+ * its first start makes macOS refuse it as "damaged" (owner's Mac, Discord
+ * 0.0.426, 2026-12-10), and the refusal stays for that copy. So nothing here
+ * writes under any .app. Discord keeps its JavaScript modules outside the
+ * app, in <branch>/app-<v>/modules/discord_desktop_core-<n>/discord_desktop_core
+ * (index.js = `module.exports = require('./core.asar');`), and its bootstrap
+ * loads that index.js to start the desktop core, which creates the window.
+ * Subline's loader goes there (installer/src/patcher/core.ts).
+ *
+ * From inside the Discord Subline is loaded in, at "host-updated" (Discord's
+ * updater finished a new copy while Discord runs), before-quit (Discord quits
+ * to switch to a new copy) and 30 s after start, every desktop_core of the
+ * running copy and of every NEWER whole copy whose index.js is Discord's own
+ * gets Subline's loader (temp file + rename; Discord's own kept as _index.js)
+ * and a marker. Another mod's index.js is never touched. Same lock file as
+ * the helper (.subline-patching, patcher/patchLock.ts), in the core folder.
+ * Every attempt (with the errno) goes to Subline/mac-host-patch.json.
+ *
+ * A Discord update found at a COLD start never loads the old desktop_core, so
+ * this hook is not running then; the core guard agent (helper/coreGuard.ts)
+ * covers that, woken by install-state at the switch.
+ *
+ * Plain JavaScript, injected with Function.prototype.toString. Free names:
+ * existsSync, readFileSync, writeFileSync, readdirSync, renameSync, statSync,
+ * unlinkSync, openSync, closeSync, join, dirname, basename, console, process,
+ * globalThis. Returns the core folders written.
+ */
+function sublinePatchMacCores(resources, home, why) {
+    const done = [];
+    const attempts = [];
+    const STUB_MAX = 64 * 1024;
+    const versionOf = name => name.slice(4).split(".").map(Number);
+    const newer = (a, b) => {
+        for (let i = 0; i < Math.max(a.length, b.length); i++) {
+            if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
+        }
+        return false;
+    };
+    const isOriginal = text => /^\s*module\.exports\s*=\s*require\(\s*(["'])\.\/core\.asar\1\s*\)\s*;?\s*$/.test(text);
+    const loaderOf = text => {
+        const m = /^const L=("(?:[^"\\]|\\.)*");\n/.exec(text);
+        if (!m) return null;
+        try {
+            const v = JSON.parse(m[1]);
+            return typeof v === "string" && v ? v : null;
+        } catch {
+            return null;
+        }
+    };
+    // Byte-identical to installer/src/patcher/core.ts coreLoaderSource (a test runs both).
+    const sublineCoreLoader = L => "const L=" + JSON.stringify(L) + ";\n"
+        + "try{globalThis.__sublineCoreDir=__dirname;const f=require(\"fs\");f.accessSync(L,f.constants.R_OK);"
+        + "if(!globalThis.__sublineLoaded){globalThis.__sublineEntry=\"desktop_core\";globalThis.__sublineLoaderPath=L;require(L)}}"
+        + "catch(e){console.error(\"[Subline] not loaded; Discord starts without it\",e)}\n"
+        + "module.exports=require(\"./core.asar\");\n";
+    const readSmall = path => {
+        try {
+            if (!existsSync(path) || statSync(path).size > STUB_MAX) return null;
+            return readFileSync(path, "utf8");
+        } catch {
+            return null;
+        }
+    };
+    const markerAt = dir => {
+        try {
+            const m = JSON.parse(readFileSync(join(dir, "subline-patch.json"), "utf8"));
+            return m !== null && typeof m === "object" && m.product === "subline" && typeof m.loaderPath === "string" ? m : null;
+        } catch {
+            return null;
+        }
+    };
+    const coreDirs = modulesDir => {
+        let names;
+        try {
+            names = readdirSync(modulesDir);
+        } catch {
+            return [];
+        }
+        const out = names.map(n => /^discord_desktop_core-(\d+)$/.exec(n)).filter(Boolean)
+            .sort((a, b) => Number(b[1]) - Number(a[1]))
+            .map(m => join(modulesDir, m[0], "discord_desktop_core"));
+        out.push(join(modulesDir, "discord_desktop_core"));
+        return out.filter(d => existsSync(join(d, "index.js")));
+    };
+    const writeVia = (path, text) => {
+        const temp = join(dirname(path), ".subline-index.js.tmp");
+        writeFileSync(temp, text, "utf8");
+        try {
+            renameSync(temp, path);
+        } catch (e) {
+            try { unlinkSync(temp); } catch { }
+            throw e;
+        }
+    };
+    try {
+        if (!resources || !home) return done;
+        const hostApp = dirname(dirname(resources));
+        const appName = basename(hostApp);
+        const dirName = { "Discord.app": "discord", "Discord PTB.app": "discordptb", "Discord Canary.app": "discordcanary" }[appName];
+        if (!dirName) return done;
+        const branchDir = join(home, "Library", "Application Support", dirName);
+        const sublineDir = join(home, "Library", "Application Support", "Subline");
+        if (!existsSync(branchDir) || !existsSync(sublineDir)) return done;
+        // Whose Discord is this: the core this process loaded carries our marker,
+        // or (an older Subline) the marker beside its app.asar stub. Read only.
+        const g = globalThis;
+        const runningCore = typeof g.__sublineCoreDir === "string" ? g.__sublineCoreDir : null;
+        const template = (runningCore !== null && markerAt(runningCore)) || markerAt(resources);
+        const loaderPath = (typeof g.__sublineLoaderPath === "string" && g.__sublineLoaderPath) || (template && template.loaderPath) || null;
+        if (!template || !loaderPath || !existsSync(loaderPath)) return done;
+        const wanted = sublineCoreLoader(loaderPath);
+        let running = null;
+        const runningDir = basename(dirname(hostApp));
+        if (/^app-\d+(\.\d+)*$/.test(runningDir)) running = versionOf(runningDir);
+        else {
+            try {
+                const v = JSON.parse(readFileSync(join(resources, "build_info.json"), "utf8")).version;
+                if (typeof v === "string" && /^\d+(\.\d+)*$/.test(v)) running = v.split(".").map(Number);
+            } catch { }
+        }
+        for (const name of readdirSync(branchDir)) {
+            if (!/^app-\d+(\.\d+)*$/.test(name)) continue;
+            if (running !== null && newer(running, versionOf(name))) continue;
+            if (!existsSync(join(branchDir, name, appName, "Contents", "Info.plist"))) continue;
+            let discordVersion = null;
+            try {
+                discordVersion = JSON.parse(readFileSync(join(branchDir, name, appName, "Contents", "Resources", "build_info.json"), "utf8")).version;
+            } catch { }
+            for (const dir of coreDirs(join(branchDir, name, "modules"))) {
+                const indexPath = join(dir, "index.js");
+                let lockFd = null;
+                try {
+                    const first = readSmall(indexPath);
+                    if (first === null) continue;
+                    if (first === wanted && markerAt(dir)) continue;
+                    const ours = first === wanted || String(loaderOf(first) || "").toLowerCase().endsWith("/subline/mod/patcher.js");
+                    if (!isOriginal(first) && !ours) continue;
+                    const lock = join(dir, ".subline-patching");
+                    try {
+                        lockFd = openSync(lock, "wx");
+                    } catch (lockErr) {
+                        if (!lockErr || lockErr.code !== "EEXIST") throw lockErr;
+                        if (Date.now() - statSync(lock).mtimeMs <= 120000) {
+                            attempts.push({ target: dir, ok: false, code: "LOCKED", message: "another Subline writer is patching it" });
+                            continue;
+                        }
+                        unlinkSync(lock);
+                        lockFd = openSync(lock, "wx");
+                    }
+                    const text = readSmall(indexPath);
+                    if (text === null) continue;
+                    const original = isOriginal(text);
+                    if (!original && !(text === wanted || String(loaderOf(text) || "").toLowerCase().endsWith("/subline/mod/patcher.js"))) continue;
+                    if (original && !existsSync(join(dir, "_index.js"))) writeFileSync(join(dir, "_index.js"), text, "utf8");
+                    if (text !== wanted) writeVia(indexPath, wanted);
+                    try {
+                        const marker = JSON.parse(JSON.stringify(template));
+                        marker.loaderPath = loaderPath;
+                        if (typeof discordVersion === "string") marker.discordVersion = discordVersion;
+                        marker.backupPath = join(dir, "_index.js");
+                        marker.patchedAt = new Date().toISOString();
+                        writeFileSync(join(dir, "subline-patch.json"), JSON.stringify(marker, null, 4) + "\n", "utf8");
+                    } catch (markerErr) {
+                        console.error("[Subline] Could not write the patch marker for Discord's desktop core", markerErr);
+                    }
+                    done.push(dir);
+                    attempts.push({ target: dir, ok: true });
+                    console.info("[Subline] Gave Discord's desktop core Subline:", dir);
+                } catch (coreErr) {
+                    attempts.push({ target: dir, ok: false, code: (coreErr && coreErr.code) || "UNKNOWN", message: String((coreErr && coreErr.message) || coreErr).slice(0, 200) });
+                    console.error("[Subline] Could not give Discord's desktop core Subline", dir, coreErr);
+                } finally {
+                    if (lockFd !== null) {
+                        try { closeSync(lockFd); } catch { }
+                        try { unlinkSync(join(dir, ".subline-patching")); } catch { }
+                    }
+                }
+            }
+        }
+    } catch (err) {
+        attempts.push({ target: null, ok: false, code: (err && err.code) || "UNKNOWN", message: String((err && err.message) || err).slice(0, 200) });
+        console.error("[Subline] Could not look for Discord's desktop core", err);
+    }
+    if (attempts.length > 0) {
+        try {
+            const sublineDir = join(home, "Library", "Application Support", "Subline");
+            if (existsSync(sublineDir)) {
+                writeFileSync(join(sublineDir, "mac-host-patch.json"), JSON.stringify({ at: new Date().toISOString(), why: why || null, pid: process.pid, running: resources, attempts }, null, 4) + "\n", "utf8");
+            }
+        } catch { }
+    }
+    return done;
+}
+
+export const MAC_CORE_FUNCTION = sublinePatchMacCores.toString() + "\n";
+
+/** When the macOS block runs: at Discord's "host-updated", as Discord quits, and 30 s after start. */
+export const MAC_HOST_HOOK_BLOCK = [
+    "",
+    "// Subline: Discord's desktop_core on macOS, never inside Discord.app (see sublinePatchMacCores).",
+    MAC_CORE_FUNCTION,
+    "if (process.platform === \"darwin\" && !process.env.DISABLE_UPDATER_AUTO_PATCHING) {",
+    "    const sublineMacCores = (why: string) => {",
+    "        try {",
+    "            sublinePatchMacCores(process.resourcesPath, process.env.HOME, why);",
+    "        } catch (sublineErr) {",
+    "            console.error(\"[Subline] The macOS desktop core patch failed\", sublineErr);",
+    "        }",
+    "    };",
+    "    EventEmitter.prototype.emit = new Proxy(EventEmitter.prototype.emit, {",
+    "        apply(target, thisArg, argArray) {",
+    "            if (argArray[0] === \"host-updated\") sublineMacCores(\"host-updated\");",
+    "            return Reflect.apply(target, thisArg, argArray);",
+    "        },",
+    "    });",
+    "    app.on(\"before-quit\", () => sublineMacCores(\"before-quit\"));",
+    "    app.whenReady().then(() => {",
+    "        const sublineStartTimer = setTimeout(() => sublineMacCores(\"start\"), 30 * 1000);",
+    "        if (sublineStartTimer && typeof sublineStartTimer.unref === \"function\") sublineStartTimer.unref();",
+    "    }).catch(() => { });",
+    "}",
+    "",
+    ""
+].join("\n");
+
+/** persistAfterDiscordUpdates.ts with the marker carried across a host update, the quit hook, and the macOS host patch. */
 export function carryMarkerOnHostUpdate(source) {
     let out = rewriteExactlyOnce(source, PERSIST_IMPORT, PERSIST_IMPORT_WITH_RW, {
         file: PERSIST_FILE,
@@ -126,7 +357,61 @@ export function carryMarkerOnHostUpdate(source) {
         file: PERSIST_FILE,
         what: "before-quit line"
     });
+    out = rewriteExactlyOnce(out, PLATFORM_BLOCK_ANCHOR, MAC_HOST_HOOK_BLOCK.replace(/^\n/, "") + PLATFORM_BLOCK_ANCHOR, {
+        file: PERSIST_FILE,
+        what: "win32/linux platform block"
+    });
     return out;
+}
+
+/**
+ * Vencord's patcher.ts loads persistAfterDiscordUpdates on win32 and linux
+ * only, so on macOS the host hook above (MAC_HOST_HOOK_BLOCK) never ran:
+ * real macOS runner, run 47250629060 (2026-12-04), no attempt recorded and
+ * Discord 0.0.425 started without Subline. The rewrite loads the file on
+ * darwin too. Its win32/linux block keeps its own platform check, so on
+ * macOS only the darwin block runs.
+ */
+export const THEMES_FILE = "src/api/Themes.ts";
+
+/** Where Vencord starts the reader's themes and QuickCSS: on page load, and when Discord's theme store loads. */
+export const THEMES_START_ANCHOR = "document.addEventListener(\"DOMContentLoaded\", () => {\n    if (IS_USERSCRIPT) return;\n";
+export const THEMES_STORE_ANCHOR = "export function initQuickCssThemeStore(themeStore: ThemeStore) {\n    if (IS_USERSCRIPT) return;\n";
+const NO_USER_STYLES = "    // Subline: no Vencord themes, theme links or QuickCSS. Subline has no switch\n"
+    + "    // for them (brandSettings removed the Themes pane), so a look left over from\n"
+    + "    // Vencord would change Discord with no way back (owner, 2026-12-09).\n"
+    + "    return;\n";
+
+/**
+ * Subline loads no Vencord themes or QuickCSS (0.2.15). The files on disk are
+ * left as they are. Anchored: a pin that moved the code fails the build.
+ */
+export function noUserStyles(source) {
+    let out = rewriteExactlyOnce(source, THEMES_START_ANCHOR, THEMES_START_ANCHOR + NO_USER_STYLES, { file: THEMES_FILE, what: "themes start on DOMContentLoaded" });
+    out = rewriteExactlyOnce(out, THEMES_STORE_ANCHOR, THEMES_STORE_ANCHOR + NO_USER_STYLES, { file: THEMES_FILE, what: "themes start with the theme store" });
+    return out;
+}
+
+export const PATCHER_FILE = "src/main/patcher.ts";
+export const PATCHER_PERSIST_ANCHOR = [
+    "    if (process.platform === \"win32\" || process.platform === \"linux\") {",
+    "        require(\"./persistAfterDiscordUpdates\");",
+    "    }",
+    ""
+].join("\n");
+export const PATCHER_PERSIST_WITH_MAC = [
+    "    if (process.platform === \"win32\" || process.platform === \"linux\" || process.platform === \"darwin\") {",
+    "        require(\"./persistAfterDiscordUpdates\");",
+    "    }",
+    ""
+].join("\n");
+
+/** patcher.ts with persistAfterDiscordUpdates loaded on macOS too (anchored). */
+export function loadPersistOnMac(source) {
+    return rewriteExactlyOnce(source, PATCHER_PERSIST_ANCHOR, PATCHER_PERSIST_WITH_MAC, {
+        file: PATCHER_FILE,
+        what: "the platform check that loads persistAfterDiscordUpdates"
+    });
 }
 
 export const WEB_STUB_FILE = "browser/VencordNativeStub.ts";
@@ -374,12 +659,52 @@ export const NOTICES_POP_FIXED = [
  * once the pinned Vencord has the fix. Vencord 1.15.16 fixed NoticesAPI and
  * Settings for Discord's 2026-11-03 change itself.
  */
+/**
+ * Discord build 689480 (2026-12-08) has '"sticker")' in two modules: the
+ * message box's buttons AND the expression picker, whose section headers also
+ * match the patch. Vencord hooked the picker, so no plugin button (✦) reached
+ * the message box, with no warning. Upstream f63ad3e (Vencord 1.15.22) finds
+ * '"appLauncher")', which only the message box's buttons have.
+ */
+export const CHAT_BUTTONS_FIND_ANCHOR = `            find: '"sticker")',\n`;
+export const CHAT_BUTTONS_FIND_FIXED = `            find: '"appLauncher")',\n`;
+
+/**
+ * Discord build 692354 (Stable, PTB and Canary, 2026-12-11) shipped badge
+ * discovery to everyone: the profile's badge row no longer has the old
+ * "forceOpen ... ariaHidden" path, so BadgeAPI's replacement for it had no
+ * effect (the patch check FAILED; the "discovery ON" replacement still hooks
+ * the row). Upstream Vencord main removed that replacement; so does this.
+ */
+export const BADGES_OFF_PATH_ANCHOR = [
+    "                // Path with 2026-04-badge-discovery OFF",
+    "                {",
+    "                    match: /(?<=forceOpen:.{0,40}?ariaHidden:!0,)children:(?=.{0,50}?(\\i)\\.id)/,",
+    "                    replace: \"children:$1.component?$self.renderBadgeComponent({...$1}):\"",
+    "                },",
+    "                // Path with 2026-04-badge-discovery ON",
+    ""
+].join("\n");
+export const BADGES_OFF_PATH_REMOVED = "";
+
 export const UPSTREAM_PATCH_FIXES = [
     {
         file: "src/api/Notices.tsx",
         what: "Notices dismissNotice and popNotice",
         from: NOTICES_POP_ANCHOR,
         to: NOTICES_POP_FIXED
+    },
+    {
+        file: "src/plugins/_api/chatButtons.ts",
+        what: "ChatInputButtonAPI find (upstream f63ad3e)",
+        from: CHAT_BUTTONS_FIND_ANCHOR,
+        to: CHAT_BUTTONS_FIND_FIXED
+    },
+    {
+        file: "src/plugins/_api/badges/index.tsx",
+        what: "BadgeAPI's badge-discovery OFF replacement (removed upstream; gone from Discord 692354)",
+        from: BADGES_OFF_PATH_ANCHOR,
+        to: BADGES_OFF_PATH_REMOVED
     }
 ];
 
@@ -389,5 +714,68 @@ export function fixUpstreamPatches(file, source) {
     for (const fix of UPSTREAM_PATCH_FIXES) {
         if (fix.file === file) out = rewriteExactlyOnce(out, fix.from, fix.to, { file, what: fix.what });
     }
+    return out;
+}
+
+/** Upstream's start of patcher.ts: find Discord's archive beside our stub and point Electron at it. */
+export const PATCHER_ASAR_ANCHOR = [
+    "// Our injector file at app/index.js",
+    "const injectorPath = require.main!.filename;",
+    "",
+    "// Original Discord app.asar name",
+    "const asarName = require.main!.path.endsWith(\"app.asar\") ? \"_app.asar\" : \"app.asar\";",
+    "",
+    "// Original Discord app.asar",
+    "const asarPath = join(dirname(injectorPath), \"..\", asarName);",
+    "",
+    "const discordPkg = require(join(asarPath, \"package.json\"));",
+    "require.main!.filename = join(asarPath, discordPkg.main);",
+    "",
+    "// @ts-expect-error Untyped method? Dies from cringe",
+    "app.setAppPath(asarPath);",
+    ""
+].join("\n");
+
+const PATCHER_ASAR_CORE_AWARE = [
+    "// Subline (0.2.15): on macOS Subline is loaded by Discord's own desktop_core",
+    "// index.js (installer/src/patcher/core.ts), after Discord's bootstrap has",
+    "// started from Discord's own app.asar: there is no other archive to find or",
+    "// load. __sublineLoaded tells that loader Subline is already running (an",
+    "// older Subline's app.asar stub loaded it first).",
+    "const sublineCoreEntry = (globalThis as any).__sublineEntry === \"desktop_core\";",
+    "(globalThis as any).__sublineLoaded = true;",
+    "if (!sublineCoreEntry) {",
+    "    // Our injector file at app/index.js",
+    "    const injectorPath = require.main!.filename;",
+    "",
+    "    // Original Discord app.asar name",
+    "    const asarName = require.main!.path.endsWith(\"app.asar\") ? \"_app.asar\" : \"app.asar\";",
+    "",
+    "    // Original Discord app.asar",
+    "    const asarPath = join(dirname(injectorPath), \"..\", asarName);",
+    "",
+    "    const discordPkg = require(join(asarPath, \"package.json\"));",
+    "    require.main!.filename = join(asarPath, discordPkg.main);",
+    "",
+    "    // @ts-expect-error Untyped method? Dies from cringe",
+    "    app.setAppPath(asarPath);",
+    "}",
+    ""
+].join("\n");
+
+/** Upstream's last lines: boot Discord's archive. */
+export const PATCHER_BOOT_ANCHOR = "console.log(\"[Vencord] Loading original Discord app.asar\");\nrequire(require.main!.filename);\n";
+const PATCHER_BOOT_CORE_AWARE = "if (!sublineCoreEntry) {\n    console.log(\"[Vencord] Loading original Discord app.asar\");\n    require(require.main!.filename);\n} else {\n    console.log(\"[Subline] Loaded from Discord's desktop_core; Discord's core starts next\");\n}\n";
+
+/**
+ * patcher.ts that also runs from Discord's desktop_core index.js (macOS,
+ * 0.2.15): with globalThis.__sublineEntry === "desktop_core" it patches
+ * BrowserWindow and the rest exactly as before, but neither looks for nor
+ * loads another app.asar. Elsewhere (Windows, an older app.asar stub) it is
+ * upstream's code unchanged. Anchored.
+ */
+export function coreEntryMode(source) {
+    let out = rewriteExactlyOnce(source, PATCHER_ASAR_ANCHOR, PATCHER_ASAR_CORE_AWARE, { file: PATCHER_FILE, what: "the app.asar lookup at the top of patcher.ts" });
+    out = rewriteExactlyOnce(out, PATCHER_BOOT_ANCHOR, PATCHER_BOOT_CORE_AWARE, { file: PATCHER_FILE, what: "the original app.asar boot at the end of patcher.ts" });
     return out;
 }

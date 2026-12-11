@@ -1,5 +1,5 @@
 import type { AppSignals } from "./appSignals";
-import type { FeedbackPostResult, RelayChannelsResult, RelayPrefsResult, StatusOptions } from "./engines/relay";
+import type { FeedbackPostResult, RelayChannelsResult, RelayPrefsResult, RelaySummaryResult, StatusOptions } from "./engines/relay";
 import type { AskResult } from "./helperKick";
 import type {
     NativeResponse, RelayCheckoutResponse, RelayLinkPollResponse, RelayMoveStartResponse, RelayRedeemResponse, RelayStatusResponse
@@ -73,11 +73,14 @@ export interface SublineTransport {
     relayChannels(credential: string, install: string, json?: string): Promise<RelayChannelsResult>;
     relayPrefs(credential: string, install: string, json?: string): Promise<RelayPrefsResult>;
     relayEvent(credential: string, install: string, name: string): Promise<boolean>;
+    relaySummary(credential: string, install: string, json: string): Promise<RelaySummaryResult>;
 }
 
 /** What only the desktop helpers can do (files beside the installed app). */
 export interface DesktopOnly {
     reportStatus(json: string): Promise<boolean>;
+    /** Subline's code runs in Discord's window: stamp rendererAt (statusFile.ts noteRendererStarted). */
+    noteRendererStarted(): Promise<boolean>;
     readStagedBuildId(): Promise<string | null>;
     readStagedVersion(): Promise<string | null>;
     readAppSignals(): Promise<AppSignals>;
@@ -194,6 +197,11 @@ export const transport: SublineTransport & DesktopOnly = {
         const fn = pick("relayChannels");
         return fn === null ? { ok: false, error: "unavailable" } : await fn(...args);
     },
+    relaySummary: async (...args) => {
+        // An older main process or add-on without it: the bar says the summary failed.
+        const fn = pick("relaySummary");
+        return fn === null ? { ok: false, error: "unavailable" } : await fn(...args);
+    },
     relayPrefs: async (...args) => {
         // An older main process or add-on without it: no sync, the settings stay on this computer.
         const fn = pick("relayPrefs");
@@ -209,6 +217,7 @@ export const transport: SublineTransport & DesktopOnly = {
         }
     },
     reportStatus: (...args) => desktopCall("reportStatus", args, false),
+    noteRendererStarted: (...args) => desktopCall("noteRendererStarted", args, false),
     readStagedBuildId: (...args) => desktopCall("readStagedBuildId", args, null),
     readStagedVersion: (...args) => desktopCall("readStagedVersion", args, null),
     readAppSignals: (...args) => desktopCall("readAppSignals", args, NO_APP_SIGNALS),

@@ -319,8 +319,8 @@ export function openPayElsewhere(url: string): boolean {
     )) !== null;
 }
 
-/** Add AI has two plans: which one to pay for on another device. */
-export function openElsewherePlanChoice(choose: (plan: "monthly" | "annual") => void): boolean {
+/** Which plan to pay for on another device: a month, a year, or once for good (0.2.15). */
+export function openElsewherePlanChoice(choose: (plan: "monthly" | "annual" | "lifetime") => void): boolean {
     return openGuardedModal(props => (
         <Modal
             {...props}
@@ -328,7 +328,8 @@ export function openElsewherePlanChoice(choose: (plan: "monthly" | "annual") => 
             subtitle={ELSEWHERE_COPY.choose}
             actions={[
                 { text: UPGRADE_COPY.monthlyButton, variant: "secondary", onClick: () => { props.onClose(); choose("monthly"); } },
-                { text: UPGRADE_COPY.annualButton, variant: "primary", onClick: () => { props.onClose(); choose("annual"); } }
+                { text: UPGRADE_COPY.annualButton, variant: "primary", onClick: () => { props.onClose(); choose("annual"); } },
+                { text: UPGRADE_COPY.lifetimeButton, variant: "secondary", onClick: () => { props.onClose(); choose("lifetime"); } }
             ]}
         />
     )) !== null;

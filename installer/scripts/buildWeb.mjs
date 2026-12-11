@@ -127,6 +127,15 @@ const HELPER_KICK_STUB = `
 export const askHelperForUpdate = async () => "no-helper";
 `;
 
+/**
+ * helperUpgrade.ts (0.2.15) makes an old computer's helper a guard: it
+ * downloads the app and runs launchctl / PowerShell (child_process, crypto,
+ * files). A browser has no helper and no app; left out of the bundle.
+ */
+const HELPER_UPGRADE_STUB = `
+export const upgradeHelper = async () => "no-helper";
+`;
+
 /** Plain, unminified: a store reviewer can read every line of it. */
 async function bundleBackground(outfile) {
     const esbuild = await import(pathToFileURL(join(VENCORD_DIR, "node_modules", "esbuild", "lib", "main.js")).href);
@@ -137,10 +146,12 @@ async function bundleBackground(outfile) {
             build.onResolve({ filter: /^@utils\/Logger$/ }, args => ({ path: args.path, namespace: "subline-stub" }));
             build.onResolve({ filter: /^\.\/engines\/(claude|gemini|groq)$/ }, args => ({ path: "key-engine", namespace: "subline-stub" }));
             build.onResolve({ filter: /^\.\/helperKick$/ }, () => ({ path: "helper-kick", namespace: "subline-stub" }));
+            build.onResolve({ filter: /^\.\/helperUpgrade$/ }, () => ({ path: "helper-upgrade", namespace: "subline-stub" }));
             build.onLoad({ filter: /.*/, namespace: "subline-stub" }, args => ({
                 contents: args.path === "@utils/Logger" ? LOGGER_STUB
                     : args.path === "key-engine" ? keyEngineStub()
                         : args.path === "helper-kick" ? HELPER_KICK_STUB
+                            : args.path === "helper-upgrade" ? HELPER_UPGRADE_STUB
                             : NODE_STUB,
                 loader: "js"
             }));

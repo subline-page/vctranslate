@@ -6,9 +6,17 @@
  * "free", "trial", "VcTranslate", "Plugins" or "plugin" (0.2.9 spec, copy
  * rules; tests/planCopy.test.ts).
  */
-/** AI prices in cents, as on the Dodo products. The yearly saving below is derived from them. */
+/**
+ * AI prices in cents, as on the Dodo products. The yearly saving below is
+ * derived from them. 0.2.15 (owner, 2026-12): $9.99 a year (was $19.99) and
+ * $19.99 once for AI for good ("lifetime"). The owner changed the one yearly
+ * Dodo product to $9.99 (2026-12-03), so every plugin's yearly checkout
+ * charges $9.99; a 0.2.14 or older button still reads "$19.99/yr" (its own
+ * text), and the payment page shows the real $9.99.
+ */
 export const AI_MONTHLY_CENTS = 199;
-export const AI_ANNUAL_CENTS = 1999;
+export const AI_ANNUAL_CENTS = 999;
+export const AI_LIFETIME_CENTS = 1999;
 
 /**
  * What a year saves against 12 months, in whole percent, rounded DOWN so the
@@ -82,8 +90,10 @@ export const UPGRADE_COPY = {
      * yearly page refuses them: the line says which button to press.
      */
     couponHint: "Coupon? Pick $1.99 a month, then enter it on the payment page.",
-    monthlyButton: "$1.99 a month",
-    annualButton: `$19.99 a year · ${ANNUAL_NOTE}`,
+    monthlyButton: `${formatUsd(AI_MONTHLY_CENTS)} a month`,
+    annualButton: `${formatUsd(AI_ANNUAL_CENTS)} a year · ${ANNUAL_NOTE}`,
+    /** 0.2.15: one payment, AI for good. Never offered to a subscriber or a buyer (nothing is sold to them). */
+    lifetimeButton: `${formatUsd(AI_LIFETIME_CENTS)} once, for good`,
     /** Monthly or Yearly on an account that already has AI (relay 409 already_owned). */
     alreadyAi: "You have this plan.",
     /** Subscribe while a payment from this install is still being confirmed. */
@@ -164,7 +174,7 @@ export const PLAN_COPY = {
      * The last-day notice, once per period (decision 12). Its button, and the
      * inline "Later". The prices ride in the same notice: no second message.
      */
-    lastDay: `Your AI translation ends tomorrow. Keep it for ${formatUsd(AI_MONTHLY_CENTS)} a month or ${formatUsd(AI_ANNUAL_CENTS)} a year.`,
+    lastDay: `Your AI translation ends tomorrow. Keep it for ${formatUsd(AI_MONTHLY_CENTS)} a month, ${formatUsd(AI_ANNUAL_CENTS)} a year, or ${formatUsd(AI_LIFETIME_CENTS)} once.`,
     subscribe: "Subscribe",
     later: "Later",
     /** The ended panel, once per period. {n}: 7, or 30 for a promo. */

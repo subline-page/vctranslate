@@ -3,7 +3,7 @@ import type { IpcMainInvokeEvent } from "electron";
 import { type AppSignals, cachedAppVersionReader, readAppSignalsSync } from "./appSignals";
 import {
     type FeedbackPostResult, fetchRelayChannels, fetchRelayCheckout, fetchRelayLink, fetchRelayLinkPoll, fetchRelayMoveFinish, fetchRelayMoveStart, fetchRelayPrefs, fetchRelayRedeem, fetchRelayStatus,
-    isFunnelEvent, MOVE_TICKET_RE, getVersionSwitch, postEvent, postFeedback, postPatchHealth, type RelayChannelsResult, type RelayPrefsResult, type RelayStatus, setRelayAppSource, setRelayOsSource, osLabel, type StatusOptions, translateWithRelayDetailed,
+    isFunnelEvent, MOVE_TICKET_RE, getVersionSwitch, postEvent, postFeedback, postPatchHealth, type RelayChannelsResult, type RelayPrefsResult, type RelayStatus, fetchRelaySummary, type RelaySummaryResult, SUMMARY_MAX_JSON, setRelayAppSource, setRelayOsSource, osLabel, type StatusOptions, translateWithRelayDetailed,
     SEND_IN_FETCH_TIMEOUT_MS
 } from "./engines/relay";
 import { HttpError } from "./httpError";
@@ -12,9 +12,10 @@ import type { CheckGives, PlanAccess } from "./planAccess";
 import type { ProviderRateLimit } from "./rateHint";
 import { withRetry } from "./retry";
 import { askHelperForUpdate as askHelper, type AskResult } from "./helperKick";
+import { upgradeHelper } from "./helperUpgrade";
 import { readStagedBuildIdSync, readStagedVersionSync } from "./stagedBuild";
 import { isBuildId } from "./statusShape";
-import { type LaunchApp, noteLaunchWhenPrimary, writeStatusBeacon } from "./statusFile";
+import { type LaunchApp, noteLaunchWhenPrimary, noteRendererStarted as noteRendererStartedOnDisk, writeStatusBeacon } from "./statusFile";
 import type { BatchRequest, EngineId, Result } from "./types";
 
 /**
@@ -412,7 +413,7 @@ export async function relayCheckout(
     plan: string,
     install?: string
 ): Promise<RelayCheckoutResponse> {
-    if (plan !== "automatic" && plan !== "monthly" && plan !== "annual") return { ok: false, error: "unknown plan" };
+    if (plan !== "automatic" && plan !== "monthly" && plan !== "annual" && plan !== "lifetime") return { ok: false, error: "unknown plan" };
     try {
         return { ok: true, url: await fetchRelayCheckout(code, plan, fetch, undefined, install) };
     } catch (err) {
@@ -629,6 +630,16 @@ export async function reportStatus(_: IpcMainInvokeEvent, json: string): Promise
 }
 
 /**
+ * Subline's code is running in Discord's window (0.2.15): the main process
+ * stamps `rendererAt` into status.json (statusFile.ts noteRendererStarted).
+ * The renderer calls it once, when the plugin's module loads, before any
+ * login. Never throws; the answer is for nothing but the caller's log.
+ */
+export async function noteRendererStarted(_: IpcMainInvokeEvent): Promise<boolean> {
+    return noteRendererStartedOnDisk();
+}
+
+/**
  * The build id of the mod bundle staged on disk (see stagedBuild.ts), or null.
  *
  * Same channel and same "never throws" contract as `reportStatus`: the
@@ -655,6 +666,10 @@ export async function readStagedVersion(_: IpcMainInvokeEvent): Promise<string |
  * is for its log only. Never throws.
  */
 export async function askHelperForUpdate(_: IpcMainInvokeEvent, buildId: unknown, pluginVersion: unknown): Promise<AskResult> {
+    // THE GUARD for old computers (helperUpgrade.ts): with the same few-minute
+    // rhythm, make sure the registered helper is a guard (0.2.15+). In the
+    // background, one at a time; the ask below never waits for it.
+    try { void upgradeHelper().catch(() => undefined); } catch { /* never */ }
     // The renderer says which build it is: the main process states no
     // identity of its own (the build stamp lives in renderer.js only).
     if (typeof buildId !== "string" || !isBuildId(buildId)) return "unreachable";
@@ -760,6 +775,18 @@ export async function relayChannels(_: IpcMainInvokeEvent, credential: string, i
     if (!isString(credential) || !isString(install)) return { ok: false, error: "rejected" };
     if (json !== undefined && (typeof json !== "string" || new TextEncoder().encode(json).length > CHANNELS_MAX_JSON)) return { ok: false, error: "rejected" };
     return fetchRelayChannels(credential, install, json, fetch);
+}
+
+/**
+ * A chat summary (chatSummary.ts, relay POST /v1/summary). Here for the
+ * reason relayStatus is: the renderer does no network for the relay. Only
+ * ever called from the summary bar's Summarize. Never throws.
+ */
+export async function relaySummary(_: IpcMainInvokeEvent, credential: string, install: string, json: string): Promise<RelaySummaryResult> {
+    if (!isString(credential) || !isString(install) || typeof json !== "string" || new TextEncoder().encode(json).length > SUMMARY_MAX_JSON) {
+        return { ok: false, error: "rejected" };
+    }
+    return fetchRelaySummary(credential, install, json, fetch);
 }
 
 /** The largest prefs POST the renderer may send (the relay takes 4 KB). */

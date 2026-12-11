@@ -18,7 +18,7 @@ import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { shippedSources, STAMP_PATH } from "../../scripts/stampBuild.mjs";
-import { fixUpstreamPatches, UPSTREAM_PATCH_FIXES } from "./vencordRewrites.mjs";
+import { fixUpstreamPatches, noUserStyles, THEMES_FILE, UPSTREAM_PATCH_FIXES } from "./vencordRewrites.mjs";
 
 /** The name a failure is reported under ("build:mod", "build:web"). */
 let buildLabel = "build";
@@ -203,7 +203,9 @@ export function installPlugin() {
  * hard failure naming it, and the answer to "what does bumping Vencord cost"
  * is: run this, fix what it names.
  */
-export const KEPT_PLUGIN_DIRS = ["_api", "_core", "clientTheme"];
+// clientTheme dropped in 0.2.15: a colour left over from Vencord recoloured
+// Discord (light theme turned dark) and Subline has no switch for it.
+export const KEPT_PLUGIN_DIRS = ["_api", "_core"];
 
 /**
  * Replace Vencord's settings section with Subline's single pane.
@@ -342,6 +344,15 @@ export function brandSettings() {
 
     writeFileSync(settingsPath, source);
 
+    // No Themes pane, so no themes: Vencord's themes and QuickCSS are not loaded.
+    const themesPath = join(VENCORD_DIR, ...THEMES_FILE.split("/"));
+    if (!existsSync(themesPath)) fail(`Vencord's checkout has no ${THEMES_FILE}; the layout has changed.`);
+    try {
+        writeFileSync(themesPath, noUserStyles(readFileSync(themesPath, "utf8")));
+    } catch (cause) {
+        fail(cause instanceof Error ? cause.message : String(cause));
+    }
+
     // END-STATE CHECK. The replacements above could each succeed and still
     // leave a pane reachable, so the result is re-read rather than assumed.
     const written = readFileSync(settingsPath, "utf8");
@@ -354,7 +365,7 @@ export function brandSettings() {
     if (!written.includes(`"subline_main"`)) {
         fail("Settings section does not build subline_main after rebranding.");
     }
-    return `1 entry (Subline), replacing Vencord's 7; unexported ${UNEXPORTED_TABS.join(", ")}`;
+    return `1 entry (Subline), replacing Vencord's 7; unexported ${UNEXPORTED_TABS.join(", ")}; no Vencord themes or QuickCSS`;
 }
 
 /**

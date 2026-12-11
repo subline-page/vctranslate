@@ -34,8 +34,8 @@ function openPricingInstead(): void {
  * top-level boundary. Throws when the modal cannot be opened at all, so the
  * caller's fallback (the pricing page) still runs.
  */
-function guardedOpen(render: (props: any) => any): string {
-    const key = openGuardedModal(render);
+function guardedOpen(render: (props: any) => any, onClosed?: () => void): string {
+    const key = openGuardedModal(render, onClosed);
     if (key === null) throw new Error("Subline: the window could not be opened");
     return key;
 }
@@ -71,11 +71,22 @@ export type PanelKind = "plan" | "planInfo" | "ended" | "update";
 /** Modal key -> kind, for each panel opened and not yet closed by its own buttons. */
 const openPanels = new Map<string, PanelKind>();
 
-/** Track a panel by the key openModal returned. Its own buttons call `forget`. */
-function track(kind: PanelKind, open: (forget: () => void) => unknown): void {
+/**
+ * Track a panel by the key openModal returned. Its own buttons call `forget`
+ * first. `closed` is Discord's onCloseCallback (it runs however the panel
+ * closes): a panel still tracked then was closed by the reader with its X,
+ * Escape or a click outside, never by one of its own buttons or by
+ * closePanel, and `dismissed` runs (a funnel step, 0.2.15).
+ */
+function track(kind: PanelKind, open: (forget: () => void, closed: () => void) => unknown, dismissed?: () => void): void {
     let key: unknown;
     const forget = () => { if (typeof key === "string") openPanels.delete(key); };
-    key = open(forget);
+    const closed = () => {
+        if (typeof key !== "string" || !openPanels.has(key)) return;
+        openPanels.delete(key);
+        try { dismissed?.(); } catch { /* a count only */ }
+    };
+    key = open(forget, closed);
     if (typeof key === "string") openPanels.set(key, kind);
 }
 
@@ -118,18 +129,22 @@ export interface PlanPanelActions {
     elsewhere?: () => void;
     /** A line under the state when there is nothing to sell (a payment on its way). */
     note?: string;
+    /** A selling panel closed with its X, Escape or a click outside: nothing tapped (a funnel step). */
+    dismissed?: () => void;
 }
 
 /**
  * THE PLAN PANEL (0.2.9 spec, decisions 11 and 15): the one window behind
  * the ✦ button, every Subscribe and every Activate. The state, then $1.99 a
- * month, $19.99 a year and "Enter a code"; "Enter a code" at every level.
- * Every button closes the panel first, then runs.
+ * month, $9.99 a year, $19.99 once (0.2.15) and "Enter a code"; "Enter a
+ * code" at every level. Every button closes the panel first, then runs.
+ * Nothing is sold to a subscription or a buyer (`subscribe` absent), so
+ * they never see the lifetime price either.
  */
 export function openPlanPanel(a: PlanPanelActions): void {
     const sells = a.subscribe !== undefined;
     try {
-        track(sells ? "plan" : "planInfo", forget => guardedOpen((props: any) => {
+        track(sells ? "plan" : "planInfo", (forget, closed) => guardedOpen((props: any) => {
             const then = (fn: () => void) => () => { forget(); props.onClose(); fn(); };
             const actions: { text: string; variant: string; onClick: () => void; }[] = [];
             if (a.enterCode !== undefined) actions.push({ text: UPGRADE_COPY.enterCodeButton, variant: "secondary", onClick: then(a.enterCode) });
@@ -137,7 +152,8 @@ export function openPlanPanel(a: PlanPanelActions): void {
                 const subscribe = a.subscribe;
                 actions.push(
                     { text: UPGRADE_COPY.monthlyButton, variant: "secondary", onClick: then(() => subscribe("monthly")) },
-                    { text: UPGRADE_COPY.annualButton, variant: "primary", onClick: then(() => subscribe("annual")) }
+                    { text: UPGRADE_COPY.annualButton, variant: "primary", onClick: then(() => subscribe("annual")) },
+                    { text: UPGRADE_COPY.lifetimeButton, variant: "secondary", onClick: then(() => subscribe("lifetime")) }
                 );
             } else {
                 actions.push({ text: PLAN_COPY.ok, variant: "primary", onClick: then(() => { }) });
@@ -149,7 +165,7 @@ export function openPlanPanel(a: PlanPanelActions): void {
                         : a.note !== undefined ? <div style={MUTED}>{a.note}</div> : null}
                 </Modal>
             );
-        }));
+        }, closed), sells ? a.dismissed : undefined);
     } catch {
         openPricingInstead();
     }
@@ -159,13 +175,14 @@ export function openPlanPanel(a: PlanPanelActions): void {
 
 /**
  * "Your 7 days of AI translation have ended." (decision 12): once per period,
- * at the next channel switch or the next start (index.tsx decides when).
- * $1.99 a month, $19.99 a year, Not now. Never shown again for the period,
- * whichever button (or the X) closes it.
+ * the moment the period ends while Discord is open (0.2.15), or at the next
+ * start (index.tsx decides when). $1.99 a month, $9.99 a year, $19.99 once,
+ * Not now. Never shown again for the period, whichever button (or the X)
+ * closes it. `dismissed`: closed with Not now, the X, Escape or outside.
  */
-export function openEndedPanel(periodDays: number, subscribe: (plan: Plan) => void): boolean {
+export function openEndedPanel(periodDays: number, subscribe: (plan: Plan) => void, dismissed?: () => void): boolean {
     try {
-        track("ended", forget => guardedOpen((props: any) => {
+        track("ended", (forget, closed) => guardedOpen((props: any) => {
             const then = (fn: () => void) => () => { forget(); props.onClose(); fn(); };
             return (
                 <Modal
@@ -173,13 +190,14 @@ export function openEndedPanel(periodDays: number, subscribe: (plan: Plan) => vo
                     title={PLAN_COPY.endedTitle.replace("{n}", String(periodDays))}
                     subtitle={PLAN_COPY.endedBody}
                     actions={[
-                        { text: PLAN_COPY.notNow, variant: "secondary", onClick: then(() => { }) },
+                        { text: PLAN_COPY.notNow, variant: "secondary", onClick: then(() => { try { dismissed?.(); } catch { /* a count only */ } }) },
                         { text: UPGRADE_COPY.monthlyButton, variant: "secondary", onClick: then(() => subscribe("monthly")) },
-                        { text: UPGRADE_COPY.annualButton, variant: "primary", onClick: then(() => subscribe("annual")) }
+                        { text: UPGRADE_COPY.annualButton, variant: "primary", onClick: then(() => subscribe("annual")) },
+                        { text: UPGRADE_COPY.lifetimeButton, variant: "secondary", onClick: then(() => subscribe("lifetime")) }
                     ]}
                 />
             );
-        }));
+        }, closed), dismissed);
         return true;
     } catch {
         // Nothing else opens in its place: it is a reminder, not a sale the reader asked for.

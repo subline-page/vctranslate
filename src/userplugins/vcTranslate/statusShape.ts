@@ -221,11 +221,87 @@ export interface StatusBeacon {
      */
     startedAt?: string | null;
     /**
+     * When Subline's code first ran in Discord's WINDOW for this launch
+     * (0.2.15), stamped by the main process when the renderer reports it,
+     * before any login: the plugin's module code runs when Vencord's renderer
+     * loads, on the login screen too, while `loadedAt` waits for the
+     * plugin's start (after Discord connects, so after a login). Proof that
+     * the main process put Subline into the window, which `startedAt` alone
+     * is not (field bug 2026-12-11: an old patcher.js stamped `startedAt`,
+     * threw, and the window had no Subline). Absent in an older build's file.
+     */
+    rendererAt?: string | null;
+    /**
      * The launch before this one (field test F3). Without it, every launch
      * overwrote the last, and a launch that crashed left no trace. One record,
      * never a chain: the file stays the same size forever.
      */
     previous?: LaunchRecord | null;
+    /**
+     * The chat summary (0.2.15) in the channel the reader was last in: what
+     * it saw and where its button went, or why there is none. Closed words
+     * and one count only. Absent until the summary first looked at a channel.
+     */
+    summary?: SummaryDiag;
+}
+
+/* ------------------------------------------------------- chat summary -- */
+
+/** What kind of chat the summary looked at. */
+export const SUMMARY_DIAG_KINDS = ["text", "voice", "dm", "group", "thread", "other"] as const;
+/** Where its unread count came from (chatSummary.ts liveUnread / mergeUnread). */
+export const SUMMARY_DIAG_SOURCES = ["discord", "discord-estimated", "loaded", "kept", "after-summary", "none"] as const;
+/** Where its button is: inside Discord's blue bar, next to ✦ in the message box, or nowhere. */
+export const SUMMARY_DIAG_PLACES = ["bluebar", "chatbutton", "none"] as const;
+/** Where the summary panel is open: at the top of the chat (the host patch), above the message box (the fallback), or closed. */
+export const SUMMARY_DIAG_PANELS = ["top", "popout", "closed"] as const;
+/** Why the button is where it is, or not shown. */
+export const SUMMARY_DIAG_REASONS = [
+    "shown", "patch-not-applied", "patch-unknown", "bluebar-absent", "no-place",
+    "below-30", "no-unread", "off-switch", "dismissed", "no-read-state", "no-channel", "error",
+    // 0.2.15 summary rules: all new messages are summarised already; the daily
+    // limit hides offers; the reopen affordance is shown; the done book is not
+    // loaded yet; the panel is open; ✦ is hidden and the top host is missing.
+    "summarized", "limit", "reopen", "starting", "panel-open", "no-panel-place"
+] as const;
+
+export interface SummaryDiag {
+    kind: typeof SUMMARY_DIAG_KINDS[number];
+    /** The unread count it saw (0 when none). */
+    unread: number;
+    source: typeof SUMMARY_DIAG_SOURCES[number];
+    placed: typeof SUMMARY_DIAG_PLACES[number];
+    reason: typeof SUMMARY_DIAG_REASONS[number];
+    plan: "paid" | "free";
+    /** Where the panel is open (absent: written by a build before the panel). */
+    panel?: typeof SUMMARY_DIAG_PANELS[number];
+    /** When it was noted (statusBeacon.ts sets it). */
+    at?: string;
+    /** The class of the last error ("TypeError"), never its message. */
+    error?: string;
+}
+
+const ERROR_CLASS = /^[A-Za-z]{1,40}$/;
+const oneOf = <T extends string>(list: readonly T[], v: unknown): v is T => typeof v === "string" && (list as readonly string[]).includes(v);
+
+/** A summary record rebuilt from untrusted input, or null when any field is off. */
+export function sanitizeSummaryDiag(value: unknown): SummaryDiag | null {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+    const raw = value as Record<string, unknown>;
+    if (!oneOf(SUMMARY_DIAG_KINDS, raw.kind) || !oneOf(SUMMARY_DIAG_SOURCES, raw.source) || !oneOf(SUMMARY_DIAG_PLACES, raw.placed)
+        || !oneOf(SUMMARY_DIAG_REASONS, raw.reason) || (raw.plan !== "paid" && raw.plan !== "free")) return null;
+    if (typeof raw.unread !== "number" || !Number.isSafeInteger(raw.unread) || raw.unread < 0 || raw.unread > 1_000_000) return null;
+    return {
+        kind: raw.kind,
+        unread: raw.unread,
+        source: raw.source,
+        placed: raw.placed,
+        reason: raw.reason,
+        plan: raw.plan,
+        ...(oneOf(SUMMARY_DIAG_PANELS, raw.panel) ? { panel: raw.panel } : {}),
+        ...(isBeaconTimestamp(raw.at) ? { at: raw.at } : {}),
+        ...(typeof raw.error === "string" && ERROR_CLASS.test(raw.error) ? { error: raw.error } : {})
+    };
 }
 
 /**
@@ -240,6 +316,8 @@ export interface LaunchRecord {
     /** The last time that launch wrote the file: its last sign of life. Null when it never loaded. */
     updatedAt: string | null;
     lastError: BeaconError | null;
+    /** When Subline's code ran in that launch's window (see StatusBeacon.rendererAt), or null/absent. */
+    rendererAt?: string | null;
 }
 
 /** Exactly what `new Date().toISOString()` emits, and nothing else. */
@@ -313,6 +391,7 @@ export function sanitizeBeacon(value: unknown): StatusBeacon | null {
     ) as Record<string, unknown>;
 
     const lastError = sanitizeBeaconError(raw.lastError);
+    const summary = sanitizeSummaryDiag(raw.summary);
 
     return {
         // Never echoed from the input: the writer states its own format, so a
@@ -338,7 +417,9 @@ export function sanitizeBeacon(value: unknown): StatusBeacon | null {
             approx: toCount(rawCounts.approx),
             upgraded: toCount(rawCounts.upgraded)
         },
-        lastError
+        lastError,
+        // Only when valid: a beacon from a build without it has no such key.
+        ...(summary ? { summary } : {})
     };
 }
 
@@ -379,17 +460,19 @@ export function sanitizeLaunchRecord(value: unknown): LaunchRecord | null {
         updatedAt: toTimestampOrNull(raw.updatedAt),
         lastError: sanitizeBeaconError(raw.lastError)
     };
+    const rendererAt = toTimestampOrNull(raw.rendererAt);
+    if (rendererAt !== null) record.rendererAt = rendererAt;
     // A record that says nothing at all is no record.
     return record.startedAt === null && record.loadedAt === null ? null : record;
 }
 
 /**
- * The two launch fields of a beacon on disk (`startedAt`, `previous`),
+ * The launch fields of a beacon on disk (`startedAt`, `rendererAt`, `previous`),
  * rebuilt the same way as the rest. Kept out of `sanitizeBeacon` because
  * only the main process writes them; the renderer never sends them.
  */
-export function sanitizeLaunchFields(value: unknown): { startedAt: string | null; previous: LaunchRecord | null } {
-    if (value === null || typeof value !== "object" || Array.isArray(value)) return { startedAt: null, previous: null };
+export function sanitizeLaunchFields(value: unknown): { startedAt: string | null; rendererAt: string | null; previous: LaunchRecord | null } {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return { startedAt: null, rendererAt: null, previous: null };
     const raw = value as Record<string, unknown>;
-    return { startedAt: toTimestampOrNull(raw.startedAt), previous: sanitizeLaunchRecord(raw.previous) };
+    return { startedAt: toTimestampOrNull(raw.startedAt), rendererAt: toTimestampOrNull(raw.rendererAt), previous: sanitizeLaunchRecord(raw.previous) };
 }

@@ -12,7 +12,7 @@
 export const FEATURE_IDS = [
     "topic", "voice-status", "rules", "guidelines", "event", "stage-topic", "thread-title", "forum-title",
     "forum-tag", "status-list", "bio", "onboarding", "status-profile", "reply-quote", "name-message",
-    "name-mention", "name-profile", "messages"
+    "name-mention", "name-profile", "chat-summary", "messages"
 ] as const;
 
 export type FeatureId = typeof FEATURE_IDS[number];

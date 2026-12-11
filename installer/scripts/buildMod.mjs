@@ -71,10 +71,11 @@ import {
     SOURCE_NOTICE_NAME
 } from "../src/bundle/spec.ts";
 import { guardDesktopBoot } from "./bootGuard.mjs";
-import { carryMarkerOnHostUpdate, PERSIST_FILE } from "./vencordRewrites.mjs";
+import { carryMarkerOnHostUpdate, coreEntryMode, loadPersistOnMac, PATCHER_FILE, PERSIST_FILE } from "./vencordRewrites.mjs";
 import {
     BUILD_DIR,
     brandSettings,
+    capture,
     fixUpstreamPatchSources,
     fail,
     installPlugin,
@@ -83,6 +84,7 @@ import {
     prepareVencord,
     prunePlugins,
     readPin,
+    REPO_ROOT,
     setBuildLabel,
     VENCORD_DIR
 } from "./vencordSource.mjs";
@@ -109,7 +111,31 @@ const DIST_FILES = [
     "renderer.css"
 ];
 
-function sourceNotice(pin, upstreamVersion, stamp) {
+/**
+ * ONE BUILD TIME PER COMMIT (0.2.15). The installer and the helper now decide
+ * "the same mod" by the bytes of every file (bundle/spec.ts
+ * sameBundleContent), not by the build id alone (field bug 2026-12-11). Two
+ * builds of the same commit used to differ in two places only: Vencord's
+ * BUILD_TIMESTAMP in renderer.js (Vencord reads SOURCE_DATE_EPOCH, in
+ * milliseconds, else Date.now()) and the "Built at" line of SOURCE.txt. So
+ * the mod inside the app and the one on the release feed, built from one
+ * commit on two runners, differed, and a machine would replace one with the
+ * other for nothing. Both now come from the last commit's time. A caller's
+ * own SOURCE_DATE_EPOCH (milliseconds, Vencord's reading) wins.
+ */
+function buildEpochMs() {
+    const given = Number(process.env.SOURCE_DATE_EPOCH);
+    if (Number.isSafeInteger(given) && given > 0) return given;
+    try {
+        const seconds = Number(capture("git", ["log", "-1", "--format=%ct"], REPO_ROOT));
+        if (Number.isSafeInteger(seconds) && seconds > 0) return seconds * 1000;
+    } catch {
+        // Not a git checkout: the build time, as before.
+    }
+    return Date.now();
+}
+
+function sourceNotice(pin, upstreamVersion, stamp, epochMs) {
     return `Subline mod bundle — corresponding source
 =========================================
 
@@ -151,7 +177,7 @@ This directory contains the compiled output of two GPL-3.0 works.
 
    The full notice is also in renderer.js.LEGAL.txt.
 
-Built at ${new Date().toISOString()} by installer/scripts/buildMod.mjs.
+Built by installer/scripts/buildMod.mjs from sources dated ${new Date(epochMs).toISOString()}.
 `;
 }
 
@@ -166,12 +192,17 @@ Built at ${new Date().toISOString()} by installer/scripts/buildMod.mjs.
 function carryMarker() {
     const path = join(VENCORD_DIR, ...PERSIST_FILE.split("/"));
     if (!existsSync(path)) fail(`Vencord's checkout has no ${PERSIST_FILE}; the layout has changed.`);
+    const patcher = join(VENCORD_DIR, ...PATCHER_FILE.split("/"));
+    if (!existsSync(patcher)) fail(`Vencord's checkout has no ${PATCHER_FILE}; the layout has changed.`);
     try {
         writeFileSync(path, carryMarkerOnHostUpdate(readFileSync(path, "utf8")));
+        // macOS too (0.2.15): the hook that gives a new Discord app Subline before its first start.
+        // and (0.2.15) runs from Discord's desktop_core index.js on macOS without loading another app.asar.
+        writeFileSync(patcher, coreEntryMode(loadPersistOnMac(readFileSync(patcher, "utf8"))));
     } catch (cause) {
         fail(cause instanceof Error ? cause.message : String(cause));
     }
-    return `${PERSIST_FILE} now carries subline-patch.json across a host update and starts the helper on quit`;
+    return `${PERSIST_FILE} now carries subline-patch.json across a host update, starts the helper on quit, and on macOS gives Discord's desktop_core Subline, never writing inside Discord.app (loaded on darwin by ${PATCHER_FILE}, which also runs from desktop_core)`;
 }
 
 function main() {
@@ -217,6 +248,9 @@ function main() {
     //   back, and the build id recorded in subline-patch.json would then name a
     //   build that is no longer installed — a healthy install reporting itself
     //   foreign, which is the exact failure the build id exists to prevent.
+    const epochMs = buildEpochMs();
+    process.env.SOURCE_DATE_EPOCH = String(epochMs);
+    log(`     build time ${new Date(epochMs).toISOString()} (SOURCE_DATE_EPOCH, the last commit's)`);
     pnpm(["build", "--standalone", "--disable-updater"]);
 
     log("5/6  Assembling the bundle");
@@ -234,7 +268,7 @@ function main() {
     writeFileSync(rendererPath, guardDesktopBoot(readFileSync(rendererPath, "utf8"), stamp.version, stamp.buildId), "utf8");
     log("     boot guard in renderer.js");
     cpSync(join(VENCORD_DIR, "LICENSE"), join(OUT_DIR, "LICENSE"));
-    writeFileSync(join(OUT_DIR, SOURCE_NOTICE_NAME), sourceNotice(pin, upstreamVersion, stamp), "utf8");
+    writeFileSync(join(OUT_DIR, SOURCE_NOTICE_NAME), sourceNotice(pin, upstreamVersion, stamp, epochMs), "utf8");
 
     writeFileSync(
         manifestPathFor(OUT_DIR),
@@ -254,7 +288,7 @@ function main() {
     // The host-update repatch must be in the loader, with our marker carry and
     // upstream's _app.asar guard (Vencord #4472). A pin without either fails.
     const loaderSource = readFileSync(join(OUT_DIR, "patcher.js"), "utf8");
-    for (const needle of ["Detected Host Update", "subline-patch.json", "[Subline] Could not carry the patch marker", "discord-quit.json", "[Subline] Could not start the background helper on quit"]) {
+    for (const needle of ["Detected Host Update", "subline-patch.json", "[Subline] Could not carry the patch marker", "discord-quit.json", "[Subline] Could not start the background helper on quit", "Gave Discord's desktop core Subline", "__sublineEntry"]) {
         if (!loaderSource.includes(needle)) fail(`the built patcher.js does not contain "${needle}".`);
     }
     if (!readFileSync(rendererPath, "utf8").includes("var sublineBoot=")) fail("the built renderer.js has no boot guard.");

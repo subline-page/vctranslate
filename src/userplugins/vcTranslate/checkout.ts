@@ -35,7 +35,8 @@
  * is tested on its own.
  */
 
-export type Plan = "automatic" | "monthly" | "annual";
+/** "lifetime" (0.2.15): $19.99 once, AI for good. */
+export type Plan = "automatic" | "monthly" | "annual" | "lifetime";
 
 /**
  * The Dodo product for Automatic ($4.99 once). Set it here (and only here).
@@ -50,10 +51,19 @@ export function isConfiguredProduct(id: string): boolean {
     return /^pdt_[A-Za-z0-9]+$/.test(id) && !/PENDING/.test(id);
 }
 
+/**
+ * The Dodo product of each plan, for the static link only (the relay is not
+ * reached). The SAME ids as the 0.2.15 entries of the relay's VARIANTS
+ * (relay/wrangler.jsonc): yearly is the one yearly product, $9.99 since
+ * 2026-12-03; lifetime is $19.99 once. A placeholder id (pdt_..._PENDING)
+ * never opens a static link (isConfiguredProduct), and tests/placeholder.test.ts
+ * plus the release scanner refuse to ship one.
+ */
 export const PLAN_PRODUCTS: Record<Plan, string> = {
     automatic: AUTOMATIC_PRODUCT_ID,
     monthly: "pdt_0No1xmbcAqHdYAvt1RNPR",
-    annual: "pdt_0No1yAve1ozdxryVGZvf6"
+    annual: "pdt_0No1yAve1ozdxryVGZvf6",
+    lifetime: "pdt_0NtGsbJgkoAsEk1mNlanp"
 };
 
 /**
@@ -78,13 +88,13 @@ export const POLL_FOR_MS = 30 * 60_000;
 export const SLOW_POLL_EVERY_MS = 5 * 60_000;
 export const SLOW_POLL_FOR_MS = 48 * 60 * 60_000;
 /**
- * How long "Payment being confirmed" replaces the buy links (P4) after a
- * checkout opens, or after the relay last answered purchase_pending. The
- * fast poll's 30 minutes, which is also the relay's own window for a
- * checkout it cannot ask Dodo about (relay CKO_WINDOW_MS). Not the whole 48
- * hours of slow polling: an abandoned checkout must not hide Add AI for two
- * days. After it, a buy press asks the relay, which still answers
- * purchase_pending while money is really moving (and that shows it again).
+ * How long "Payment being confirmed" replaces the buy links (P4) after the
+ * relay last answered purchase_pending: a payment the relay has really seen
+ * (its buying: row, from Dodo's first payment notice). The fast poll's 30
+ * minutes. NEVER from a checkout merely opened (0.2.15): a buyer who closed
+ * the payment page unpaid must be able to press a price again at once (the
+ * relay hands back the same unpaid page). While money is really moving the
+ * relay's status says so too (access.paymentPending).
  */
 export const PENDING_SHOWN_FOR_MS = POLL_FOR_MS;
 
@@ -357,7 +367,8 @@ export function createCheckoutFlow(deps: CheckoutDeps): CheckoutFlow {
         if (gen !== generation) return { answer: false };
         deadline = now() + POLL_FOR_MS;
         slowDeadline = now() + SLOW_POLL_FOR_MS;
-        markPending();
+        // Waited for, but not "on its way": nothing is paid yet, and the
+        // price buttons stay usable (PENDING_SHOWN_FOR_MS, 0.2.15).
         schedule(gen, bearer);
         return { url };
     };

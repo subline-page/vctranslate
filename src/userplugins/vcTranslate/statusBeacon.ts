@@ -33,7 +33,7 @@ import { Logger } from "@utils/Logger";
 
 import {
     BEACON_FORMAT, BUILD_ID, PLUGIN_VERSION, tierForEngine,
-    type BeaconErrorCode, type BeaconTier, type StatusBeacon
+    type BeaconErrorCode, type BeaconTier, sanitizeSummaryDiag, type StatusBeacon, type SummaryDiag
 } from "./statusShape";
 import type { EngineId } from "./types";
 import { clearRecentErrors, noteRecentError } from "./recentErrors";
@@ -69,6 +69,8 @@ let lastRenderedAt: string | null = null;
 let lastEngine: EngineId | null = null;
 let counts: Record<BeaconTier, number> = { approx: 0, upgraded: 0 };
 let lastError: { code: BeaconErrorCode; at: string } | null = null;
+/** The chat summary in the last channel it looked at (closed words, one count). */
+let summary: SummaryDiag | null = null;
 
 let lastWriteAt = 0;
 let pendingWrite: ReturnType<typeof setTimeout> | null = null;
@@ -96,7 +98,8 @@ function snapshot(): StatusBeacon | null {
         lastRenderedAt,
         lastEngine,
         counts: { ...counts },
-        lastError: lastError === null ? null : { ...lastError }
+        lastError: lastError === null ? null : { ...lastError },
+        ...(summary === null ? {} : { summary: { ...summary } })
     };
 }
 
@@ -157,6 +160,28 @@ function scheduleWrite(): void {
 }
 
 /**
+ * "Subline's code is in Discord's window" (0.2.15). Called once, when the
+ * plugin's module loads: Vencord's renderer loads on Discord's login screen
+ * too, so this needs no login, unlike recordPluginLoaded (the plugin starts
+ * after Discord connects). The main process stamps `rendererAt` into
+ * status.json; the first-start gate (scripts/discordFirstStart.mjs) requires
+ * it, because `startedAt` alone was stamped by an old patcher.js that then
+ * threw and left the window without Subline (field bug 2026-12-11).
+ *
+ * MODULE LOAD: a throw here would stop every plugin from loading, so nothing
+ * here may throw or reject. A browser (no desktop helpers) does nothing; an
+ * older main process without the call fails inside the catch.
+ */
+export function recordRendererStarted(): void {
+    try {
+        if (!isDesktop()) return;
+        void Promise.resolve(transport.noteRendererStarted()).catch(() => { /* diagnostics only */ });
+    } catch {
+        // Nothing to report with; Subline starts all the same.
+    }
+}
+
+/**
  * "The plugin loaded." The single most important thing the beacon says, and the
  * only write that skips the throttle.
  *
@@ -171,6 +196,7 @@ export function recordPluginLoaded(): void {
     lastEngine = null;
     counts = { approx: 0, upgraded: 0 };
     lastError = null;
+    summary = null;
     clearRecentErrors();
     announcedWriteFailure = false;
     if (pendingWrite !== null) {
@@ -235,6 +261,21 @@ export function recordError(code: BeaconErrorCode, status?: number): void {
 }
 
 /**
+ * What the chat summary saw and where its button went (chatSummary.ts
+ * report), for the owner to read in status.json without DevTools. Only
+ * closed words and a count reach the file (statusShape.ts sanitizeSummaryDiag);
+ * anything else is dropped here already. Never throws.
+ */
+export function recordSummary(diag: SummaryDiag): void {
+    try {
+        const clean = sanitizeSummaryDiag({ ...diag, at: nowIso() });
+        if (clean === null) return;
+        summary = clean;
+        scheduleWrite();
+    } catch { /* diagnostics must never become the failure */ }
+}
+
+/**
  * Drop this session. Called from stop(), so a disabled plugin leaves no armed
  * timer behind and the next start() begins a genuinely new session.
  */
@@ -249,6 +290,7 @@ export function resetStatusBeacon(): void {
     lastEngine = null;
     counts = { approx: 0, upgraded: 0 };
     lastError = null;
+    summary = null;
     clearRecentErrors();
     lastWriteAt = 0;
     announcedWriteFailure = false;

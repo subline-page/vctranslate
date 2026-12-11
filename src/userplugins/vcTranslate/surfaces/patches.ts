@@ -304,5 +304,46 @@ export const SURFACE_PATCHES: SurfacePatch[] = [
             match: /(\(0,\i\.jsx\)\(\i\.\i,\{variant:"(?:text|body)-md\/medium",color:"text-strong",children:(\i)\.title\}\),\2\.description\.length>0\?\(0,\i\.jsx\)\(\i\.\i,\{variant:"(?:text|body)-xs\/normal",color:"text-default",children:\2\.description\}\):null)\]/,
             replace: "$1,$self.onboardingOptionLines($2)]"
         }]
+    },
+
+    /*
+     * CHAT SUMMARY (0.2.15). The button goes INSIDE Discord's blue "N new
+     * messages since …" bar at the top of the chat, between its text and Mark
+     * As Read, where the reader sees it without scrolling. When this patch
+     * does not apply (or Discord draws its other bar), the button sits next to
+     * ✦ in the message box instead (summaryUi.tsx SummaryChip).
+     */
+    {
+        surface: "chat summary: \"✦ Summarize N new messages\" inside Discord's new messages bar",
+        source: "Discord build 2026-12-03 (public web bundle): the new messages bar (NewMessagesBar), the only module with this find; its props are { content, channelId }",
+        find: "NewMessagesBarJumpToNewMessages_",
+        replacement: [{
+            // The bar's children: [the jump button (the text), the Mark As
+            // Read part]. One child goes between them; arguments[0] is the
+            // bar's own props (a function component, not an arrow).
+            match: /("aria-describedby":\i,children:\(0,\i\.jsxs?\)\("span",\{id:\i,className:\i\.\i,children:\i\}\)\}\)\}\),)(?=\(0,\i\.jsxs?\)\("div",\{className:\i\.\i,children:\(0,\i\.jsxs?\)\(\i\.\i,\{offset:4)/,
+            replace: "$1$self.newMessagesBarSummary(arguments[0]),"
+        }]
+    },
+
+    /*
+     * CHAT SUMMARY PANEL (0.2.15 rework). The summary drops down at the top
+     * of the chat, under Discord's blue bar. It is a child of the chat's
+     * messages wrapper (position: relative), the same parent the blue bar is
+     * drawn in, NOT of the bar: Discord removes the bar when it marks the
+     * channel read or the reader scrolls to the bottom, and the panel stays.
+     * When this patch does not apply, the panel opens above the message box
+     * instead (summaryUi.tsx SummaryPopout).
+     */
+    {
+        surface: "chat summary: the panel under Discord's new messages bar, at the top of the chat",
+        source: "Discord build 2026-12-03 (public web bundle): the chat's messages list (module 730276), the only module with this find; the wrapper's children are [the new messages bar or nothing, the scroller]",
+        find: "jumpToPresentBar:",
+        replacement: [{
+            // children:[null==<warning banner>&&<new messages bar>, <scroller with {channel}>]
+            // One child goes after the bar; the channel is the scroller's.
+            match: /(children:\[null==\i&&\i,)(?=\(0,\i\.jsxs?\)\(\i,\{channel:(\i),scrollManager:\i,children:\[\(0,\i\.jsx\)\(\i,\{ref:)/,
+            replace: "$1$self.chatSummaryPanel($2),"
+        }]
     }
 ];

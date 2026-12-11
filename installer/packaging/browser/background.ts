@@ -17,8 +17,9 @@
 
 // The plugin's own desktop functions: same relay headers, retries and shapes.
 import { setRelayAppSource } from "../../../src/userplugins/vcTranslate/engines/relay";
+import { type RelayOs, setRelayOsSource } from "../../../src/userplugins/vcTranslate/engines/relay";
 import * as native from "../../../src/userplugins/vcTranslate/native";
-import { addonAppHeader, CALL_TAG, type Consent, guardFetch, type NativeFunctions, route, technicalDataAllowed } from "./router";
+import { addonAppHeader, addonOsLabel, CALL_TAG, type Consent, guardFetch, type NativeFunctions, route, technicalDataAllowed } from "./router";
 
 declare const browser: any;
 declare const chrome: any;
@@ -37,6 +38,19 @@ try {
     appHeader = null;
 }
 setRelayAppSource(() => appHeader);
+
+// And the operating system (x-subline-os), as the desktop names it (0.2.15).
+// Read once; until the browser answers, requests go without it. A browser
+// that cannot say sends none, and a request never fails over it.
+let os: RelayOs | null = null;
+setRelayOsSource(() => os);
+try {
+    const set = (info: { os?: unknown; } | undefined) => { os = addonOsLabel(info?.os); };
+    const asked = api.runtime.getPlatformInfo?.((info: { os?: unknown; } | undefined) => set(info));
+    if (asked && typeof asked.then === "function") asked.then(set, () => { /* no header */ });
+} catch {
+    os = null;
+}
 
 // Firefox: the manifest declares data collection, and a patch health report
 // (technical data) is optional there, so it goes only when the user allowed
