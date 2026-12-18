@@ -687,6 +687,14 @@ export const BADGES_OFF_PATH_ANCHOR = [
 ].join("\n");
 export const BADGES_OFF_PATH_REMOVED = "";
 
+export const BADGES_DIRECTORY_MATCH_ANCHOR = "                match: /(\\i\\.\\i\\.getBadges\\((\\i)\\))(?=:\\[\\],\\[\\2\\]\\))/,\n";
+
+export const BADGES_DIRECTORY_MATCH_FIXED = "                // Canary 698678: the module also holds a second getBadges memo; patch only the one followed by {earnable.\n                match: /(\\i\\.\\i\\.getBadges\\((\\i)\\))(?=:\\[\\],\\[\\2\\]\\),\\{earnable)/,\n";
+
+export const BADGES_DIRECTORY_FIND_ANCHOR =`            find: "badge_directory_closed",\n`;
+
+export const BADGES_DIRECTORY_FIND_FIXED = `            // Canary 698678 moved badge_directory_closed out of the badge directory panel's module; showBadgeIndicators is in it on every channel.\n            find: "showBadgeIndicators",\n`;
+
 export const UPSTREAM_PATCH_FIXES = [
     {
         file: "src/api/Notices.tsx",
@@ -705,6 +713,18 @@ export const UPSTREAM_PATCH_FIXES = [
         what: "BadgeAPI's badge-discovery OFF replacement (removed upstream; gone from Discord 692354)",
         from: BADGES_OFF_PATH_ANCHOR,
         to: BADGES_OFF_PATH_REMOVED
+    },
+    {
+        file: "src/plugins/_api/badges/index.tsx",
+        what: "BadgeAPI find badge_directory_closed (Canary 698678)",
+        from: BADGES_DIRECTORY_FIND_ANCHOR,
+        to: BADGES_DIRECTORY_FIND_FIXED
+    },
+    {
+        file: "src/plugins/_api/badges/index.tsx",
+        what: "BadgeAPI getBadges match (Canary 698678)",
+        from: BADGES_DIRECTORY_MATCH_ANCHOR,
+        to: BADGES_DIRECTORY_MATCH_FIXED
     }
 ];
 
