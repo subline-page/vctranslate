@@ -677,23 +677,38 @@ export const CHAT_BUTTONS_FIND_FIXED = `            find: '"appLauncher")',\n`;
  * the row). Upstream Vencord main removed that replacement; so does this.
  */
 export const BADGES_OFF_PATH_ANCHOR = [
+    "                },",
     "                // Path with 2026-04-badge-discovery OFF",
     "                {",
     "                    match: /(?<=forceOpen:.{0,40}?ariaHidden:!0,)children:(?=.{0,50}?(\\i)\\.id)/,",
     "                    replace: \"children:$1.component?$self.renderBadgeComponent({...$1}):\"",
     "                },",
     "                // Path with 2026-04-badge-discovery ON",
+    "                {",
+    "                    match: /(?<=fallbackIconSrc:.{0,50}?)children:(?=.{0,50}?(\\i)\\.id)/,",
     ""
 ].join("\n");
-export const BADGES_OFF_PATH_REMOVED = "";
+/** The same place with the OFF replacement gone: the line before and the line after it, as upstream Vencord 1.15.22 has them. */
+export const BADGES_OFF_PATH_REMOVED = [
+    "                },",
+    "                {",
+    "                    match: /(?<=fallbackIconSrc:.{0,50}?)children:(?=.{0,50}?(\\i)\\.id)/,",
+    ""
+].join("\n");
 
-export const BADGES_DIRECTORY_MATCH_ANCHOR = "                match: /(\\i\\.\\i\\.getBadges\\((\\i)\\))(?=:\\[\\],\\[\\2\\]\\))/,\n";
-
-export const BADGES_DIRECTORY_MATCH_FIXED = "                // Canary 698678: the module also holds a second getBadges memo; patch only the one followed by {earnable.\n                match: /(\\i\\.\\i\\.getBadges\\((\\i)\\))(?=:\\[\\],\\[\\2\\]\\),\\{earnable)/,\n";
-
-export const BADGES_DIRECTORY_FIND_ANCHOR =`            find: "badge_directory_closed",\n`;
-
-export const BADGES_DIRECTORY_FIND_FIXED = `            // Canary 698678 moved badge_directory_closed out of the badge directory panel's module; showBadgeIndicators is in it on every channel.\n            find: "showBadgeIndicators",\n`;
+export const BADGES_DIRECTORY_FIND_ANCHOR = [
+    String.raw`            find: "badge_directory_closed",`,
+    String.raw`            replacement: {`,
+    String.raw`                match: /(\i\.\i\.getBadges\((\i)\))(?=:\[\],\[\2\]\))/,`,
+    ""
+].join("\n");
+export const BADGES_DIRECTORY_FIND_FIXED = [
+    String.raw`            // Canary 698681: badge_directory_closed left the module that holds the BadgeDirectoryPanel and Modal stores; find by the panel and patch its (first) store only`,
+    String.raw`            find: 'location:"BadgeDirectoryPanel"',`,
+    String.raw`            replacement: {`,
+    String.raw`                match: /(\i\.\i\.getBadges\((\i)\))(?=:\[\],\[\2\]\),\{earnable:)/,`,
+    ""
+].join("\n");
 
 export const UPSTREAM_PATCH_FIXES = [
     {
@@ -716,25 +731,39 @@ export const UPSTREAM_PATCH_FIXES = [
     },
     {
         file: "src/plugins/_api/badges/index.tsx",
-        what: "BadgeAPI find badge_directory_closed (Canary 698678)",
+        what: "BadgeAPI directory badges find (Canary 698681 moved badge_directory_closed to another module)",
         from: BADGES_DIRECTORY_FIND_ANCHOR,
         to: BADGES_DIRECTORY_FIND_FIXED
-    },
-    {
-        file: "src/plugins/_api/badges/index.tsx",
-        what: "BadgeAPI getBadges match (Canary 698678)",
-        from: BADGES_DIRECTORY_MATCH_ANCHOR,
-        to: BADGES_DIRECTORY_MATCH_FIXED
     }
 ];
 
-/** One file's source with its UPSTREAM_PATCH_FIXES applied (anchored, see above). */
-export function fixUpstreamPatches(file, source) {
+/**
+ * Does `source` already hold `fix` (a newer Vencord pin made the same change)?
+ * Only when the anchor is gone AND the fixed text is there. A fix whose `to`
+ * is empty can never prove that, so a removal keeps a line of context on each
+ * side in both `from` and `to` (BADGES_OFF_PATH_*).
+ */
+export function upstreamHasFix(source, fix) {
+    return fix.to !== "" && !source.includes(fix.from) && source.includes(fix.to);
+}
+
+/**
+ * One file's source with its UPSTREAM_PATCH_FIXES applied (anchored, see
+ * above). A fix the source already has (a newer Vencord pin made the same
+ * change, upstreamHasFix) is skipped and reported through `onSkip`, so the
+ * build log says so and the entry can be dropped. Any other source without
+ * exactly one anchor still stops the build with the cause.
+ */
+export function fixUpstreamPatches(file, source, onSkip = () => { }) {
     let out = source;
-    for (const fix of UPSTREAM_PATCH_FIXES) {
-        if (fix.file === file) out = rewriteExactlyOnce(out, fix.from, fix.to, { file, what: fix.what });
-    }
+    for (const fix of UPSTREAM_PATCH_FIXES) if (fix.file === file) out = applyUpstreamFix(fix, out, onSkip);
     return out;
+}
+
+/** One UPSTREAM_PATCH_FIXES entry on its file's source (what fixUpstreamPatches does per entry). */
+export function applyUpstreamFix(fix, source, onSkip = () => { }) {
+    if (upstreamHasFix(source, fix)) { onSkip(fix); return source; }
+    return rewriteExactlyOnce(source, fix.from, fix.to, { file: fix.file, what: fix.what });
 }
 
 /** Upstream's start of patcher.ts: find Discord's archive beside our stub and point Electron at it. */
