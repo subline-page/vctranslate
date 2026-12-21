@@ -15,6 +15,6 @@
  * stale, so the two can never drift silently.
  */
 
-export const PLUGIN_VERSION = "0.2.17";
+export const PLUGIN_VERSION = "0.2.18";
 
-export const BUILD_ID = "884ba9973f973ce8";
+export const BUILD_ID = "0a2edc2fb5952ef3";
