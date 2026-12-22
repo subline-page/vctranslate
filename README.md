@@ -2,7 +2,7 @@
 
 This is the complete corresponding source for the translation plugin inside [Subline](https://subline.page), released under the GPL-3.0-or-later (see `LICENSE`).
 
-Each tag matches one Subline release. The tag `v0.2.19` is the source of Subline 0.2.19, build id `09608a459420d954`.
+Each tag matches one Subline release. The tag `v0.2.21` is the source of Subline 0.2.21, build id `c97cb7f9d90d7436`.
 
 ## What is here
 
