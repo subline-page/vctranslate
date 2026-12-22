@@ -1,9 +1,11 @@
 import type { IpcMainInvokeEvent } from "electron";
 
+import { type CauseSources, readCauseSourcesSync } from "./causeSources";
+
 import { type AppSignals, cachedAppVersionReader, readAppSignalsSync } from "./appSignals";
 import {
     type FeedbackPostResult, fetchRelayChannels, fetchRelayCheckout, fetchRelayLink, fetchRelayLinkPoll, fetchRelayMoveFinish, fetchRelayMoveStart, fetchRelayPrefs, fetchRelayRedeem, fetchRelayStatus,
-    isFunnelEvent, MOVE_TICKET_RE, getVersionSwitch, postEvent, postFeedback, postPatchHealth, type RelayChannelsResult, type RelayPrefsResult, type RelayStatus, fetchRelaySummary, type RelaySummaryResult, SUMMARY_MAX_JSON, setRelayAppSource, setRelayOsSource, osLabel, type StatusOptions, translateWithRelayDetailed,
+    isFunnelEvent, MOVE_TICKET_RE, getVersionSwitch, postCause, postEvent, postFeedback, postPatchHealth, type RelayChannelsResult, type RelayPrefsResult, type RelayStatus, fetchRelaySummary, type RelaySummaryResult, SUMMARY_MAX_JSON, setRelayAppSource, setRelayOsSource, osLabel, type StatusOptions, translateWithRelayDetailed,
     SEND_IN_FETCH_TIMEOUT_MS
 } from "./engines/relay";
 import { HttpError } from "./httpError";
@@ -13,7 +15,8 @@ import type { ProviderRateLimit } from "./rateHint";
 import { withRetry } from "./retry";
 import { askHelperForUpdate as askHelper, type AskResult } from "./helperKick";
 import { upgradeHelper } from "./helperUpgrade";
-import { readStagedBuildIdSync, readStagedVersionSync } from "./stagedBuild";
+import { readStagedBuildIdSync, readStagedUpdateSync, readStagedVersionSync } from "./stagedBuild";
+import type { StagedUpdate } from "./updateNotice";
 import { isBuildId } from "./statusShape";
 import { type LaunchApp, noteLaunchWhenPrimary, noteRendererStarted as noteRendererStartedOnDisk, writeStatusBeacon } from "./statusFile";
 import type { BatchRequest, EngineId, Result } from "./types";
@@ -661,6 +664,15 @@ export async function readStagedVersion(_: IpcMainInvokeEvent): Promise<string |
 }
 
 /**
+ * The staged bundle's build id, version and restartFor in one read (see
+ * stagedBuild.ts), or null. What the restart decision reads (updateNotice.ts:
+ * quiet unless this Subline is broken here). Never throws.
+ */
+export async function readStagedUpdate(_: IpcMainInvokeEvent): Promise<StagedUpdate | null> {
+    return readStagedUpdateSync();
+}
+
+/**
  * Ask the background helper for a newer build now, when the release feed has
  * one (helperKick.ts). The renderer calls this every few minutes; the answer
  * is for its log only. Never throws.
@@ -691,6 +703,23 @@ export async function askHelperForUpdate(_: IpcMainInvokeEvent, buildId: unknown
 export async function relayPatchHealth(_: IpcMainInvokeEvent, install: string, json: string): Promise<boolean | "rejected"> {
     if (typeof install !== "string" || typeof json !== "string" || json.length > 8_192) return false;
     return postPatchHealth(install, json, fetch);
+}
+
+/**
+ * Send a cause report (causeReport.ts) for this install. Here for the reason
+ * relayStatus is. Never throws: "ok", "rejected" (400) or "later".
+ */
+export async function relayCause(_: IpcMainInvokeEvent, install: string, json: string): Promise<"ok" | "rejected" | "later"> {
+    if (typeof install !== "string" || typeof json !== "string" || json.length > 16_384) return "rejected";
+    return postCause(install, json, fetch);
+}
+
+/**
+ * The local cause records (causeSources.ts), cleaned to codes and counts.
+ * Main process only, like readAppSignals. Never throws.
+ */
+export async function readCauseSources(_: IpcMainInvokeEvent): Promise<CauseSources> {
+    return readCauseSourcesSync();
 }
 
 /**
